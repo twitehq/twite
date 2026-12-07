@@ -1,0 +1,46 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <!--
+    Twite logo: a single curved feather, its vane breaking into clumps where the
+    barbs part. A gradient runs from deep brown at the quill to warm amber at the
+    tip, on a warm paper tile. Full-bleed square (no squircle), for
+    contexts that supply their own corner mask or want sharp corners. This SVG is a master; the PNG is rendered from it.
+  -->
+  <defs>
+    <!-- Paper ground, slightly lit from the top. -->
+    <linearGradient id="ground" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f7f4ec"/>
+      <stop offset="1" stop-color="#e7e1d3"/>
+    </linearGradient>
+    <!-- Along the feather, quill to tip, in the feather's own coordinates. -->
+    <linearGradient id="feather" gradientUnits="userSpaceOnUse" x1="190" y1="384" x2="212" y2="32">
+      <stop offset="0" stop-color="#2a1810"/>
+      <stop offset="1" stop-color="#c27a3e"/>
+    </linearGradient>
+    <!-- The shaft and the gaps between the barbs, cut out of the vane. -->
+    <mask id="cuts" maskUnits="userSpaceOnUse" x="0" y="0" width="400" height="400">
+      <rect width="400" height="400" fill="#fff"/>
+      <g fill="#000">
+        <path d="M 199.4 62.0 C 176.0 150.0 172.7 240.0 182.5 312.0 C 167.3 240.0 169.3 150.0 199.4 62.0 Z"/>
+        <path d="M 226.7 110.5 Q 200.8 140.0 176.0 180.0 Q 202.6 143.0 223.7 125.5 Z"/>
+        <path d="M 219.1 182.0 Q 195.9 214.0 176.0 256.0 Q 198.2 217.0 218.5 198.0 Z"/>
+        <path d="M 209.5 243.0 Q 194.4 269.0 182.2 302.0 Q 197.1 272.0 210.8 257.0 Z"/>
+        <path d="M 127.1 96.5 Q 150.2 126.0 174.1 166.0 Q 147.4 129.0 123.7 111.5 Z"/>
+        <path d="M 105.8 152.0 Q 137.1 185.0 171.2 228.0 Q 134.8 188.0 104.1 168.0 Z"/>
+        <path d="M 105.9 214.0 Q 139.2 246.0 176.2 286.0 Q 137.2 249.0 106.4 230.0 Z"/>
+        <path d="M 118.1 253.5 Q 147.8 278.0 180.0 308.0 Q 146.0 281.0 119.1 262.5 Z"/>
+        <path d="M 204.4 271.5 Q 193.4 289.5 183.9 311.0 Q 196.2 292.5 205.7 280.5 Z"/>
+      </g>
+    </mask>
+  </defs>
+
+  <g>
+    <rect width="1024" height="1024" fill="url(#ground)"/>
+    <!-- The feather is drawn upright in a 400 grid and tilted 40 degrees; its
+         300-unit bounding square (55.5, 61) is scaled to 720 px and centred. -->
+    <g transform="translate(152 152) scale(2.4) translate(-55.5 -61)">
+      <g transform="rotate(40 200 208)">
+        <path fill="url(#feather)" mask="url(#cuts)" d="M 212.2 32.0 C 225.6 64.0 225.4 112.0 215.9 170.0 C 213.8 228.0 208.5 276.0 193.5 304.0 C 189.6 312.0 187.1 320.0 188.5 332.0 C 193.8 352.0 198.0 368.0 202.6 384.0 C 195.6 368.0 188.8 352.0 181.8 332.0 C 168.4 302.0 109.2 262.0 106.6 180.0 C 117.9 112.0 162.0 60.0 212.2 32.0 Z"/>
+      </g>
+    </g>
+  </g>
+</svg>

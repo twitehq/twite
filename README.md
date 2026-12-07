@@ -1,6 +1,9 @@
 <div align="center">
 
-# Twite
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-text-dark.png" />
+  <img src=".github/assets/logo-text.png" alt="Twite" width="332" height="120" />
+</picture>
 
 **The model serving framework for Rust.**
 
