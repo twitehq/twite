@@ -118,6 +118,12 @@ jobs:
     steps:
       - name: Create release
         run: |
+          # The tag must still name the commit this run built and published.
+          tagged=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
+          if [[ $tagged != "$GITHUB_SHA" ]]; then
+            echo "::error::$TAG now points to $tagged, but this run published $GITHUB_SHA"
+            exit 1
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists."
             exit 0
