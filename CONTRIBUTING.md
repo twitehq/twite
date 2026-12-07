@@ -154,8 +154,10 @@ assets in the rendered HTML. External URLs are skipped. The check mirrors
 GitHub Pages' `/twite/` URL prefix in a temporary directory; the published
 book stays in `book/book`.
 
-Its examples are doctests of the `twite` crate, so
-`cargo test --workspace --all-features` compiles and runs them. Mark examples
+The book's examples are doctests of the `twite` crate: `crates/twite/src/lib.rs`
+includes each chapter in a `#[cfg(doctest)]` module, so
+`cargo test --workspace --all-features` compiles and runs them. A new chapter
+must be added to that module as well as to `book/src/SUMMARY.md`. Mark examples
 that start a server or download a model `no_run`, and hide boilerplate with
 `# ` lines, which both rustdoc and mdBook hide.
 

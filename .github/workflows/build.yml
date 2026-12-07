@@ -11,6 +11,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rustfmt.toml"
+      - "clippy.toml"
       - ".github/workflows/build.yml"
   pull_request:
     branches: [main, release]
@@ -20,6 +21,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rustfmt.toml"
+      - "clippy.toml"
       - ".github/workflows/build.yml"
   workflow_dispatch:
 
