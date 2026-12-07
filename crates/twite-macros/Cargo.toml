@@ -1,0 +1,29 @@
+# https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package]
+name = "twite-macros"
+description = "Procedural macros for the Twite model serving framework"
+readme = "./README.md"
+keywords = ["inference", "serving", "batching", "machine-learning", "framework"]
+categories = ["asynchronous", "web-programming::http-server", "science"]
+
+version = { workspace = true }
+rust-version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+publish = { workspace = true }
+
+authors = { workspace = true }
+repository = { workspace = true }
+documentation = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lib]
+proc-macro = true
+path = "src/lib.rs"
+
+[lints]
+workspace = true
