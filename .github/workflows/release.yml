@@ -36,6 +36,23 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      # The release is named after the tag, so the tag must match the version
+      # of every crate it publishes.
+      - name: Check tag matches crate versions
+        run: |
+          cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.publish != []) | "\(.name) \(.version)"' > crates.txt
+          status=0
+          while read -r name version; do
+            if [[ v$version != "$TAG" ]]; then
+              echo "::error::$name is at $version, but the tag is $TAG"
+              status=1
+            fi
+          done < crates.txt
+          exit "$status"
+        env:
+          TAG: ${{ github.ref_name }}
+
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
 
@@ -50,7 +67,9 @@ jobs:
       # A crate with no published version yet has no baseline and is skipped.
       - name: Check semver
         run: |
-          mapfile -t crates < <(scripts/registry.sh published)
+          # Not `< <(...)`: that would hide a failed lookup behind an empty list.
+          scripts/registry.sh published > crates.txt
+          mapfile -t crates < crates.txt
           if (( ${#crates[@]} == 0 )); then
             echo "No crate is on crates.io yet; nothing to compare against."
             exit 0
@@ -77,7 +96,9 @@ jobs:
       # rerun after a partial publish finishes the rest.
       - name: Publish
         run: |
-          mapfile -t crates < <(scripts/registry.sh unpublished)
+          # Not `< <(...)`: that would hide a failed lookup behind an empty list.
+          scripts/registry.sh unpublished > crates.txt
+          mapfile -t crates < crates.txt
           if (( ${#crates[@]} == 0 )); then
             echo "Every crate version is already on crates.io."
             exit 0
