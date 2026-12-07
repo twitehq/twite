@@ -1,0 +1,22 @@
+[book]
+title = "The Twite Book"
+authors = ["Oleh Martsokha"]
+description = "A guide to serving machine learning models with Twite, the Rust model serving framework."
+language = "en"
+
+[rust]
+edition = "2024"
+
+[output.html]
+site-url = "/twite/"
+git-repository-url = "https://github.com/twitehq/twite"
+edit-url-template = "https://github.com/twitehq/twite/edit/main/book/{path}"
+default-theme = "light"
+preferred-dark-theme = "navy"
+# The chapters are short, so the sidebar lists chapters only, not the
+# current page's headings.
+sidebar-header-nav = false
+
+# The playground has no twite, so examples cannot run there.
+[output.html.playground]
+runnable = false
