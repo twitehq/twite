@@ -40,16 +40,9 @@ impl<S> Layer<S> for CatchPanicLayer {
 }
 
 /// The service of a [`CatchPanicLayer`], answering panics with an error.
+#[derive(Clone)]
 pub struct CatchPanic<S> {
     inner: tower_http::catch_panic::CatchPanic<S, Handler>,
-}
-
-impl<S: Clone> Clone for CatchPanic<S> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
 }
 
 impl<S> fmt::Debug for CatchPanic<S> {

@@ -634,7 +634,7 @@ mod tests {
         });
         let app = axum::Router::from(super::Prometheus { handle }.routes());
 
-        let reply = send(&app, request(Method::GET, "/metrics", None)).await;
+        let reply = crate::testing::get(&app, "/metrics").await;
         assert_eq!(reply.status, StatusCode::OK);
         let body = reply.body.as_str().unwrap();
         assert!(

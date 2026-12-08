@@ -6,14 +6,12 @@ use std::path::Path;
 use axum::RequestExt as _;
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Request};
-use axum::http::HeaderMap;
-use axum::http::header::CONTENT_TYPE;
 use futures_util::StreamExt as _;
 use tempfile::{NamedTempFile, TempPath};
 use tokio::io::AsyncWriteExt as _;
 use twite_core::{Error, Result};
 
-use super::{Field, FromField, check_content_type};
+use super::{Field, FromField, check_content_type, content_type};
 
 /// An uploaded file, read into memory, with its name and content type.
 ///
@@ -32,8 +30,7 @@ use super::{Field, FromField, check_content_type};
 /// For large files, prefer [`TempFile`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct File {
-    name: Option<String>,
-    content_type: Option<String>,
+    meta: Meta,
     data: Bytes,
 }
 
@@ -43,8 +40,7 @@ impl File {
     #[must_use]
     pub fn new(data: impl Into<Bytes>) -> Self {
         Self {
-            name: None,
-            content_type: None,
+            meta: Meta::default(),
             data: data.into(),
         }
     }
@@ -52,14 +48,14 @@ impl File {
     /// Sets the file's name.
     #[must_use]
     pub fn with_file_name(mut self, file_name: impl Into<String>) -> Self {
-        self.name = Some(file_name.into());
+        self.meta.name = Some(file_name.into());
         self
     }
 
     /// Sets the file's content type.
     #[must_use]
     pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
-        self.content_type = Some(content_type.into());
+        self.meta.content_type = Some(content_type.into());
         self
     }
 
@@ -67,13 +63,13 @@ impl File {
     /// unchecked.
     #[must_use]
     pub fn file_name(&self) -> Option<&str> {
-        self.name.as_deref()
+        self.meta.name.as_deref()
     }
 
     /// The file's content type, as the client declared it.
     #[must_use]
     pub fn content_type(&self) -> Option<&str> {
-        self.content_type.as_deref()
+        self.meta.content_type.as_deref()
     }
 
     /// The file's data.
@@ -109,17 +105,14 @@ impl File {
     /// error if the file has no content type or one that matches no
     /// pattern.
     pub fn require_content_type(&self, accepted: &[&str]) -> Result<()> {
-        check_content_type(&subject(self.file_name()), self.content_type(), accepted)
+        self.meta.require_content_type(accepted)
     }
 }
 
 impl FromField for File {
     async fn from_field(field: Field<'_>) -> Result<Self> {
-        let file_name = field.file_name().map(str::to_owned);
-        let content_type = field.content_type().map(str::to_owned);
         Ok(Self {
-            name: file_name,
-            content_type,
+            meta: Meta::of(&field),
             data: field.bytes().await?,
         })
     }
@@ -129,13 +122,9 @@ impl<S: Send + Sync> FromRequest<S> for File {
     type Rejection = Error;
 
     async fn from_request(request: Request, state: &S) -> Result<Self> {
-        let content_type = header_content_type(request.headers());
+        let meta = Meta::of_request(&request);
         let data = Bytes::from_request(request, state).await?;
-        Ok(Self {
-            name: None,
-            content_type,
-            data,
-        })
+        Ok(Self { meta, data })
     }
 }
 
@@ -147,8 +136,7 @@ impl<S: Send + Sync> FromRequest<S> for File {
 /// Like [`File`], it is a field of a [multipart form](super) or the whole
 /// request body.
 pub struct TempFile {
-    name: Option<String>,
-    content_type: Option<String>,
+    meta: Meta,
     path: TempPath,
     len: u64,
 }
@@ -158,13 +146,13 @@ impl TempFile {
     /// unchecked.
     #[must_use]
     pub fn file_name(&self) -> Option<&str> {
-        self.name.as_deref()
+        self.meta.name.as_deref()
     }
 
     /// The file's content type, as the client declared it.
     #[must_use]
     pub fn content_type(&self) -> Option<&str> {
-        self.content_type.as_deref()
+        self.meta.content_type.as_deref()
     }
 
     /// Where the file is, in the system's temporary directory.
@@ -194,7 +182,7 @@ impl TempFile {
     /// error if the file has no content type or one that matches no
     /// pattern.
     pub fn require_content_type(&self, accepted: &[&str]) -> Result<()> {
-        check_content_type(&subject(self.file_name()), self.content_type(), accepted)
+        self.meta.require_content_type(accepted)
     }
 
     /// Moves the file to `path`, where it is kept. Moving it to another file
@@ -214,8 +202,8 @@ impl TempFile {
 impl fmt::Debug for TempFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TempFile")
-            .field("file_name", &self.name)
-            .field("content_type", &self.content_type)
+            .field("file_name", &self.meta.name)
+            .field("content_type", &self.meta.content_type)
             .field("path", &self.path())
             .field("len", &self.len)
             .finish()
@@ -224,13 +212,12 @@ impl fmt::Debug for TempFile {
 
 impl FromField for TempFile {
     async fn from_field(mut field: Field<'_>) -> Result<Self> {
-        let file_name = field.file_name().map(str::to_owned);
-        let content_type = field.content_type().map(str::to_owned);
+        let meta = Meta::of(&field);
         let mut writer = Writer::create()?;
         while let Some(chunk) = field.chunk().await? {
             writer.write(&chunk).await?;
         }
-        writer.finish(file_name, content_type).await
+        writer.finish(meta).await
     }
 }
 
@@ -238,7 +225,7 @@ impl<S: Send + Sync> FromRequest<S> for TempFile {
     type Rejection = Error;
 
     async fn from_request(request: Request, _: &S) -> Result<Self> {
-        let content_type = header_content_type(request.headers());
+        let meta = Meta::of_request(&request);
         let mut body = request.with_limited_body().into_body().into_data_stream();
         let mut writer = Writer::create()?;
         while let Some(chunk) = body.next().await {
@@ -246,7 +233,7 @@ impl<S: Send + Sync> FromRequest<S> for TempFile {
                 .write(&chunk.map_err(crate::endpoint::body_error)?)
                 .await?;
         }
-        writer.finish(None, content_type).await
+        writer.finish(meta).await
     }
 }
 
@@ -273,34 +260,47 @@ impl Writer {
         Ok(())
     }
 
-    async fn finish(
-        mut self,
-        file_name: Option<String>,
-        content_type: Option<String>,
-    ) -> Result<TempFile> {
+    async fn finish(mut self, meta: Meta) -> Result<TempFile> {
         self.file.flush().await.map_err(Error::internal)?;
         Ok(TempFile {
-            name: file_name,
-            content_type,
+            meta,
             path: self.path,
             len: self.len,
         })
     }
 }
 
-/// How errors about a file start.
-fn subject(file_name: Option<&str>) -> String {
-    match file_name {
-        Some(name) => format!("The file `{name}`"),
-        None => "The file".to_owned(),
-    }
+/// An uploaded file's name and content type, as the client gave them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Meta {
+    name: Option<String>,
+    content_type: Option<String>,
 }
 
-fn header_content_type(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
+impl Meta {
+    /// The file name and content type of a part.
+    fn of(field: &Field<'_>) -> Self {
+        Self {
+            name: field.file_name().map(str::to_owned),
+            content_type: field.content_type().map(str::to_owned),
+        }
+    }
+
+    /// The content type of a request, and no file name.
+    fn of_request(request: &Request) -> Self {
+        Self {
+            name: None,
+            content_type: content_type(request.headers()).map(str::to_owned),
+        }
+    }
+
+    fn require_content_type(&self, accepted: &[&str]) -> Result<()> {
+        let subject = match &self.name {
+            Some(name) => format!("The file `{name}`"),
+            None => "The file".to_owned(),
+        };
+        check_content_type(&subject, self.content_type.as_deref(), accepted)
+    }
 }
 
 #[cfg(test)]
@@ -311,7 +311,7 @@ mod tests {
     use axum::http::header::CONTENT_TYPE;
     use serde_json::json;
 
-    use super::{File, TempFile};
+    use super::{File, Meta, TempFile};
     use crate::Router;
     use crate::extract::Json;
     use crate::testing::send;
@@ -365,8 +365,7 @@ mod tests {
         let mut writer_file = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut writer_file, b"weights").unwrap();
         let file = TempFile {
-            name: None,
-            content_type: None,
+            meta: Meta::default(),
             path: writer_file.into_temp_path(),
             len: 7,
         };

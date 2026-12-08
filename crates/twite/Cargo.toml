@@ -15,7 +15,6 @@ publish = { workspace = true }
 
 authors = { workspace = true }
 repository = { workspace = true }
-documentation = { workspace = true }
 
 [package.metadata.docs.rs]
 all-features = true
@@ -24,7 +23,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["prometheus", "multipart", "macros"]
 
-# `Server::prometheus`, which serves metrics at `/metrics`
+# `telemetry::Prometheus`, which serves metrics at `/metrics`
 prometheus = ["twite-runtime/prometheus"]
 
 # `extract::Multipart`, `File` and `TempFile`, for uploads
@@ -39,7 +38,7 @@ sqlite = ["dep:twite-sqlite"]
 [dependencies]
 # Internal crates
 twite-core = { workspace = true, features = ["axum"] }
-twite-runtime = { workspace = true, features = [] }
+twite-runtime = { workspace = true }
 twite-sqlite = { workspace = true, optional = true }
 
 [lints]

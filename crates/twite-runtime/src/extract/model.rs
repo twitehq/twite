@@ -56,14 +56,20 @@ impl<M> ModelHandle<M> {
 
     /// Provides the model of a [pending](Self::pending) handle.
     ///
+    /// It is meant for `pending` handles only: setting the handle of a
+    /// [`load`](Self::load) or [`load_blocking`](Self::load_blocking) that has
+    /// not finished keeps this model, and drops the loader's outcome.
+    ///
     /// # Errors
     ///
     /// Gives `model` back if the handle already has a model or a failure.
     pub fn set(&self, model: M) -> Result<(), M> {
-        self.model.set(Ok(model)).map_err(|already| match already {
-            Ok(model) => model,
-            Err(_) => unreachable!("`set` only stores models"),
-        })
+        self.model
+            .set(Ok(model))
+            .map_err(|rejected| match rejected {
+                Ok(model) => model,
+                Err(_) => unreachable!("`set` only stores models"),
+            })
     }
 
     /// The model, once loaded.
@@ -120,8 +126,8 @@ impl<M> ModelHandle<M> {
                 "model failed to load"
             ),
         }
-        // Only `pending` handles can be set elsewhere, and loaders make their
-        // own handles, so the slot is empty.
+        // The slot is empty unless `set` was called on this loader's handle;
+        // then the model given there is kept, and this outcome dropped.
         self.model.set(outcome).ok();
     }
 }
@@ -215,7 +221,9 @@ impl<M> fmt::Debug for ModelHandle<M> {
 /// It compiles only if the state holds a `ModelHandle<M>`, through axum's
 /// `FromRef`. While the model is still loading, the request gets an
 /// [`Unavailable`](twite_core::ErrorKind::Unavailable) error with the code
-/// [`MODEL_LOADING`].
+/// [`MODEL_LOADING`]; once it failed to load, an
+/// [`Internal`](twite_core::ErrorKind::Internal) error with the code
+/// [`MODEL_FAILED`].
 pub struct Model<M>(ModelHandle<M>);
 
 impl<M> Model<M> {

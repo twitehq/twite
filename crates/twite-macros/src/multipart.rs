@@ -44,18 +44,11 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
     let slots = fields.iter().map(Field::slot);
     let unknown = if container.deny_unknown_fields {
-        quote!(return ::core::result::Result::Err(#private::unknown(name)))
+        quote!(name => return ::core::result::Result::Err(#private::unknown(name)),)
     } else {
-        quote!(continue)
+        quote!(_ => {})
     };
-    let indices = fields.iter().enumerate().map(|(index, field)| {
-        let part = &field.part;
-        quote!(::core::option::Option::Some(#part) => #index,)
-    });
-    let reads = fields
-        .iter()
-        .enumerate()
-        .map(|(index, field)| field.read(index, &private));
+    let reads = fields.iter().map(|field| field.read(&private));
     let values = fields.iter().map(|field| field.value(&private));
 
     Ok(quote! {
@@ -66,16 +59,9 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             ) -> #private::Result<Self> {
                 #(#slots)*
                 while let ::core::option::Option::Some(field) = fields.next_field().await? {
-                    let index: usize = match field.name() {
-                        #(#indices)*
-                        name => {
-                            let _ = name;
-                            #unknown;
-                        }
-                    };
-                    match index {
+                    match field.name() {
                         #(#reads)*
-                        _ => ::core::unreachable!(),
+                        #unknown
                     }
                 }
                 ::core::result::Result::Ok(Self { #(#values),* })
@@ -193,9 +179,7 @@ impl Field {
         }
         Ok(parsed)
     }
-}
 
-impl Field {
     /// Declares the local variable the field is read into.
     fn slot(&self) -> TokenStream {
         let slot = &self.slot;
@@ -210,9 +194,9 @@ impl Field {
         }
     }
 
-    /// Reads a part into the field's variable: the match arm for the field's
-    /// index.
-    fn read(&self, index: usize, private: &TokenStream) -> TokenStream {
+    /// Reads a part into the field's variable: the match arm for the part's
+    /// name.
+    fn read(&self, private: &TokenStream) -> TokenStream {
         let slot = &self.slot;
         let part = &self.part;
         let inner = &self.inner;
@@ -233,7 +217,7 @@ impl Field {
                 #slot = ::core::option::Option::Some(#read);
             },
         };
-        quote!(#index => { #limit #content_type #store })
+        quote!(::core::option::Option::Some(#part) => { #limit #content_type #store })
     }
 
     /// The field in the struct expression, from its variable.

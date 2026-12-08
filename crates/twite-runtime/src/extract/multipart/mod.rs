@@ -60,14 +60,15 @@
 //! # Errors
 //!
 //! A request that is not `multipart/form-data` is an
-//! [`UnsupportedMediaType`](ErrorKind::UnsupportedMediaType) error, and a
-//! malformed one an [`InvalidInput`](ErrorKind::InvalidInput) error. Problems
-//! with a field are [`Unprocessable`](ErrorKind::Unprocessable) errors naming
+//! [`UnsupportedMediaType`](twite_core::ErrorKind::UnsupportedMediaType) error,
+//! and a malformed one an [`InvalidInput`](twite_core::ErrorKind::InvalidInput)
+//! error. Problems with a field are
+//! [`Unprocessable`](twite_core::ErrorKind::Unprocessable) errors naming
 //! it, with the codes [`MISSING_FIELD`], [`INVALID_FIELD`],
 //! [`DUPLICATE_FIELD`] and [`UNKNOWN_FIELD`]. A part over its limit is a
-//! [`PayloadTooLarge`](ErrorKind::PayloadTooLarge) error, and one of a content
-//! type not accepted an
-//! [`UnsupportedMediaType`](ErrorKind::UnsupportedMediaType) error.
+//! [`PayloadTooLarge`](twite_core::ErrorKind::PayloadTooLarge) error, and one
+//! of a content type not accepted an
+//! [`UnsupportedMediaType`](twite_core::ErrorKind::UnsupportedMediaType) error.
 //!
 //! The whole request is also subject to the route's body size limit: the
 //! application's, `server.max_body_size`, unless the route
@@ -80,12 +81,11 @@ use std::fmt::{self, Display};
 use std::str::FromStr;
 
 use axum::body::Bytes;
-use axum::extract::multipart::{MultipartError, MultipartRejection};
 use axum::extract::{FromRequest, Request};
 use axum::http::HeaderMap;
 use axum::http::header::CONTENT_TYPE;
 use serde::de::DeserializeOwned;
-use twite_core::{Error, ErrorKind, Result};
+use twite_core::{Error, Result};
 /// Derives [`FromMultipart`] for a struct; see the
 /// [module documentation](self).
 #[cfg(feature = "macros")]
@@ -120,25 +120,16 @@ where
     type Rejection = Error;
 
     async fn from_request(request: Request, state: &S) -> Result<Self> {
-        if !is_multipart(request.headers()) {
-            return Err(Error::new(
-                ErrorKind::UnsupportedMediaType,
+        if !content_type(request.headers())
+            .is_some_and(|value| essence(value).eq_ignore_ascii_case("multipart/form-data"))
+        {
+            return Err(Error::unsupported_media_type(
                 "Expected a request with `Content-Type: multipart/form-data`.",
             ));
         }
-        let inner = axum::extract::Multipart::from_request(request, state)
-            .await
-            .map_err(from_rejection)?;
+        let inner = axum::extract::Multipart::from_request(request, state).await?;
         T::from_multipart(Fields { inner }).await.map(Self)
     }
-}
-
-fn is_multipart(headers: &HeaderMap) -> bool {
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("multipart/form-data"))
 }
 
 /// A type read from a multipart form; derive it with
@@ -162,11 +153,7 @@ impl Fields {
     ///
     /// If the body is malformed, or larger than the body size limit.
     pub async fn next_field(&mut self) -> Result<Option<Field<'_>>> {
-        let field = self
-            .inner
-            .next_field()
-            .await
-            .map_err(from_multipart_error)?;
+        let field = self.inner.next_field().await?;
         Ok(field.map(|inner| Field {
             inner,
             limit: None,
@@ -214,7 +201,7 @@ impl Field<'_> {
     }
 
     /// Limits the part's size: reading more than `bytes` is a
-    /// [`PayloadTooLarge`](ErrorKind::PayloadTooLarge) error.
+    /// [`PayloadTooLarge`](twite_core::ErrorKind::PayloadTooLarge) error.
     #[must_use]
     pub fn limit(mut self, bytes: usize) -> Self {
         self.limit = Some(bytes);
@@ -226,8 +213,9 @@ impl Field<'_> {
     ///
     /// # Errors
     ///
-    /// An [`UnsupportedMediaType`](ErrorKind::UnsupportedMediaType) error if
-    /// the part declares no content type or one that matches no pattern.
+    /// An [`UnsupportedMediaType`](twite_core::ErrorKind::UnsupportedMediaType)
+    /// error if the part declares no content type or one that matches no
+    /// pattern.
     pub fn require_content_type(&self, accepted: &[&str]) -> Result<()> {
         check_content_type(
             &format!("The field `{}`", self.label()),
@@ -242,20 +230,17 @@ impl Field<'_> {
     ///
     /// If the body is malformed, or the part is over its limit.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>> {
-        let chunk = self.inner.chunk().await.map_err(from_multipart_error)?;
+        let chunk = self.inner.chunk().await?;
         if let Some(chunk) = &chunk {
             self.read = self.read.saturating_add(chunk.len());
             if let Some(limit) = self.limit
                 && self.read > limit
             {
-                return Err(Error::new(
-                    ErrorKind::PayloadTooLarge,
-                    format!(
-                        "The field `{}` is larger than {}.",
-                        self.label(),
-                        DisplaySize(limit)
-                    ),
-                ));
+                return Err(Error::payload_too_large(format!(
+                    "The field `{}` is larger than {}.",
+                    self.label(),
+                    DisplaySize(limit)
+                )));
             }
         }
         Ok(chunk)
@@ -267,6 +252,11 @@ impl Field<'_> {
     ///
     /// As [`chunk`](Self::chunk).
     pub async fn bytes(mut self) -> Result<Bytes> {
+        self.read_all().await
+    }
+
+    /// The part's data, leaving the field borrowed so errors can name it.
+    async fn read_all(&mut self) -> Result<Bytes> {
         let Some(first) = self.chunk().await? else {
             return Ok(Bytes::new());
         };
@@ -288,10 +278,13 @@ impl Field<'_> {
     ///
     /// As [`chunk`](Self::chunk), or an [`INVALID_FIELD`] error if the data
     /// is not UTF-8.
-    pub async fn text(self) -> Result<String> {
-        let label = self.label().to_owned();
-        let bytes = self.bytes().await?;
-        String::from_utf8(bytes.into()).map_err(|_| invalid_field(&label, "it is not UTF-8 text"))
+    pub async fn text(mut self) -> Result<String> {
+        self.read_text().await
+    }
+
+    async fn read_text(&mut self) -> Result<String> {
+        let bytes = self.read_all().await?;
+        String::from_utf8(bytes.into()).map_err(|_| self.invalid("it is not UTF-8 text"))
     }
 
     /// The part's text, parsed.
@@ -300,14 +293,13 @@ impl Field<'_> {
     ///
     /// As [`text`](Self::text), or an [`INVALID_FIELD`] error if the text
     /// does not parse.
-    pub async fn parse<T>(self) -> Result<T>
+    pub async fn parse<T>(mut self) -> Result<T>
     where
         T: FromStr,
         T::Err: Display,
     {
-        let label = self.label().to_owned();
-        let text = self.text().await?;
-        text.parse().map_err(|error| invalid_field(&label, error))
+        let text = self.read_text().await?;
+        text.parse().map_err(|error| self.invalid(error))
     }
 
     /// The part's data, as JSON.
@@ -316,17 +308,20 @@ impl Field<'_> {
     ///
     /// As [`chunk`](Self::chunk), or an [`INVALID_FIELD`] error if the data
     /// is not JSON of the right shape.
-    pub async fn json<T: DeserializeOwned>(self) -> Result<T> {
-        let label = self.label().to_owned();
-        let bytes = self.bytes().await?;
-        serde_json::from_slice(&bytes).map_err(|error| invalid_field(&label, error))
+    pub async fn json<T: DeserializeOwned>(mut self) -> Result<T> {
+        let bytes = self.read_all().await?;
+        serde_json::from_slice(&bytes).map_err(|error| self.invalid(error))
     }
 
     /// An [`INVALID_FIELD`] error naming the field, for [`FromField`]
     /// implementations.
     #[must_use]
     pub fn invalid(&self, reason: impl Display) -> Error {
-        invalid_field(self.label(), reason)
+        Error::unprocessable(format!(
+            "The field `{}` is invalid: {reason}.",
+            self.label()
+        ))
+        .with_code(INVALID_FIELD)
     }
 
     fn label(&self) -> &str {
@@ -422,25 +417,18 @@ from_text!(
 pub mod __private {
     pub use twite_core::Result;
 
-    use super::{DUPLICATE_FIELD, Error, ErrorKind, MISSING_FIELD, UNKNOWN_FIELD};
+    use super::{DUPLICATE_FIELD, Error, MISSING_FIELD, UNKNOWN_FIELD};
     pub use super::{Field, Fields, FromField, FromMultipart};
 
     #[must_use]
     pub fn missing(name: &str) -> Error {
-        Error::new(
-            ErrorKind::Unprocessable,
-            format!("The field `{name}` is missing."),
-        )
-        .with_code(MISSING_FIELD)
+        Error::unprocessable(format!("The field `{name}` is missing.")).with_code(MISSING_FIELD)
     }
 
     #[must_use]
     pub fn duplicate(name: &str) -> Error {
-        Error::new(
-            ErrorKind::Unprocessable,
-            format!("The field `{name}` was sent more than once."),
-        )
-        .with_code(DUPLICATE_FIELD)
+        Error::unprocessable(format!("The field `{name}` was sent more than once."))
+            .with_code(DUPLICATE_FIELD)
     }
 
     #[must_use]
@@ -449,22 +437,14 @@ pub mod __private {
             Some(name) => format!("The field `{name}` is not expected."),
             None => "A part has no field name.".to_owned(),
         };
-        Error::new(ErrorKind::Unprocessable, message).with_code(UNKNOWN_FIELD)
+        Error::unprocessable(message).with_code(UNKNOWN_FIELD)
     }
-}
-
-fn invalid_field(name: &str, reason: impl Display) -> Error {
-    Error::new(
-        ErrorKind::Unprocessable,
-        format!("The field `{name}` is invalid: {reason}."),
-    )
-    .with_code(INVALID_FIELD)
 }
 
 /// Checks a declared content type against patterns such as `image/*`.
 fn check_content_type(subject: &str, content_type: Option<&str>, accepted: &[&str]) -> Result<()> {
     let matches = |actual: &str| {
-        let essence = actual.split(';').next().unwrap_or_default().trim();
+        let essence = essence(actual);
         accepted
             .iter()
             .any(|pattern| match pattern.strip_suffix("/*") {
@@ -482,35 +462,41 @@ fn check_content_type(subject: &str, content_type: Option<&str>, accepted: &[&st
         .join(", ");
     match content_type {
         Some(actual) if matches(actual) => Ok(()),
-        Some(actual) => Err(Error::new(
-            ErrorKind::UnsupportedMediaType,
-            format!("{subject} has the content type `{actual}`; expected {expected}."),
-        )),
-        None => Err(Error::new(
-            ErrorKind::UnsupportedMediaType,
-            format!("{subject} has no content type; expected {expected}."),
-        )),
+        Some(actual) => Err(Error::unsupported_media_type(format!(
+            "{subject} has the content type `{actual}`; expected {expected}."
+        ))),
+        None => Err(Error::unsupported_media_type(format!(
+            "{subject} has no content type; expected {expected}."
+        ))),
     }
 }
 
-fn from_rejection(rejection: MultipartRejection) -> Error {
-    Error::new(
-        ErrorKind::from_status(rejection.status()),
-        rejection.body_text(),
-    )
-    .with_source(rejection)
+/// A content type's essence, `type/subtype`, without parameters.
+fn essence(content_type: &str) -> &str {
+    content_type.split(';').next().unwrap_or_default().trim()
 }
 
-fn from_multipart_error(error: MultipartError) -> Error {
-    Error::new(ErrorKind::from_status(error.status()), error.body_text()).with_source(error)
+/// The `Content-Type` header, if it is text.
+fn content_type(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
 }
 
-/// A size in bytes, in the largest binary unit it is a whole number of.
+/// A size in bytes, in the largest unit it is a whole number of, binary
+/// before decimal.
 struct DisplaySize(usize);
 
 impl Display for DisplaySize {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const UNITS: [(usize, &str); 3] = [(1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")];
+        const UNITS: [(usize, &str); 6] = [
+            (1 << 30, "GiB"),
+            (1_000_000_000, "GB"),
+            (1 << 20, "MiB"),
+            (1_000_000, "MB"),
+            (1 << 10, "KiB"),
+            (1_000, "KB"),
+        ];
         let bytes = self.0;
         match UNITS
             .iter()
@@ -553,6 +539,16 @@ mod tests {
         )
         .await;
         assert_eq!(reply.body, "a,b");
+    }
+
+    #[test]
+    fn sizes_display_in_whole_units() {
+        let display = |bytes| super::DisplaySize(bytes).to_string();
+        assert_eq!(display(50 << 20), "50 MiB");
+        assert_eq!(display(50_000_000), "50 MB");
+        assert_eq!(display(1 << 30), "1 GiB");
+        assert_eq!(display(2_000), "2 KB");
+        assert_eq!(display(1_500), "1500 bytes");
     }
 
     #[tokio::test]

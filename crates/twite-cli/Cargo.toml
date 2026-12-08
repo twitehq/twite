@@ -15,7 +15,6 @@ publish = { workspace = true }
 
 authors = { workspace = true }
 repository = { workspace = true }
-documentation = { workspace = true }
 
 # Installed as `twite`. Its docs are skipped: they would collide with the
 # `twite` library's at `target/doc/twite`.

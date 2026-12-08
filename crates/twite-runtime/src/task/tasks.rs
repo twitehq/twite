@@ -1,6 +1,6 @@
 //! [`Tasks`]: runs tasks, and answers for them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +19,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 use tower::ServiceExt as _;
-use twite_core::{Error, ErrorKind, Result};
+use twite_core::{Error, Result};
 use uuid::Uuid;
 
 use super::status::{
@@ -40,7 +40,7 @@ const UNFINISHED: &[TaskStatus] = &[TaskStatus::Pending, TaskStatus::Running];
 
 /// The tasks of a service: runs them, and keeps them in a [`TaskStore`].
 ///
-/// A router keeps them in memory unless given others with
+/// A router has its own unless given others with
 /// [`Router::tasks`](crate::Router::tasks). Clones share the same tasks. The
 /// builder methods start a new set of tasks: call them before serving.
 ///
@@ -156,7 +156,7 @@ impl Tasks {
 
     /// Sets how long a task may run before it fails with the code
     /// [`TASK_TIMED_OUT`], unless its route sets a timeout of its own with
-    /// [`EndpointExt::timeout`](crate::endpoint::Endpoint::timeout).
+    /// [`Endpoint::timeout`](crate::endpoint::Endpoint::timeout).
     #[must_use]
     pub fn timeout(self, timeout: Duration) -> Self {
         self.with(|settings| settings.timeout = Some(timeout))
@@ -244,9 +244,9 @@ impl Tasks {
     ///
     /// # Errors
     ///
-    /// A [`NotFound`](ErrorKind::NotFound) error with the code
+    /// A [`NotFound`](twite_core::ErrorKind::NotFound) error with the code
     /// [`TASK_NOT_FOUND`] if there is no such task, or an
-    /// [`Internal`](ErrorKind::Internal) error if the store fails.
+    /// [`Internal`](twite_core::ErrorKind::Internal) error if the store fails.
     pub async fn info(&self, id: &str) -> Result<TaskInfo> {
         self.info_in(None, id).await
     }
@@ -292,21 +292,18 @@ impl Tasks {
     ///
     /// # Errors
     ///
-    /// As [`info`](Self::info), or a [`Conflict`](ErrorKind::Conflict) error
-    /// with the code [`TASK_FINISHED`] if the task has finished.
+    /// As [`info`](Self::info), or a
+    /// [`Conflict`](twite_core::ErrorKind::Conflict) error with the code
+    /// [`TASK_FINISHED`] if the task has finished.
     pub async fn cancel(&self, id: &str) -> Result<TaskInfo> {
         self.cancel_in(None, id).await
     }
 
     pub(super) async fn cancel_in(&self, scope: Option<Scope<'_>>, id: &str) -> Result<TaskInfo> {
         let record = self.find(scope, id, false).await?;
-        match self.cancel_record(record.id).await? {
-            Some(info) => Ok(info),
-            None => Err(
-                Error::new(ErrorKind::Conflict, "The task has already finished.")
-                    .with_code(TASK_FINISHED),
-            ),
-        }
+        self.cancel_record(record.id).await?.ok_or_else(|| {
+            Error::conflict("The task has already finished.").with_code(TASK_FINISHED)
+        })
     }
 
     /// Removes a task and its result, cancelling it first if it has not
@@ -355,14 +352,7 @@ impl Tasks {
     pub(crate) async fn recover(&self) {
         // Without its application, which has been dropped, these tasks
         // cannot run anything: the tasks are left for another to recover.
-        let alive = self
-            .inner
-            .router
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .upgrade()
-            .is_some();
-        if !alive {
+        if self.router().is_none() {
             return;
         }
         let unfinished = match self.backend().unfinished().await {
@@ -375,7 +365,7 @@ impl Tasks {
                 return;
             }
         };
-        let scheduled: Vec<Uuid> = self.handles().keys().copied().collect();
+        let scheduled: HashSet<Uuid> = self.handles().keys().copied().collect();
         let mut resumed = 0_usize;
         for record in unfinished {
             if scheduled.contains(&record.id) {
@@ -411,8 +401,7 @@ impl Tasks {
         match (record.result, record.status) {
             (Some(result), _) => Ok(result.into_response()),
             (None, TaskStatus::Canceled) => {
-                Err(Error::new(ErrorKind::Conflict, "The task was cancelled.")
-                    .with_code(TASK_FINISHED))
+                Err(Error::conflict("The task was cancelled.").with_code(TASK_FINISHED))
             }
             (None, _) => Err(not_finished()),
         }
@@ -434,7 +423,7 @@ impl Tasks {
                     "Only failed or cancelled tasks can be retried.",
                 ));
             }
-            _ => {}
+            TaskStatus::Failed | TaskStatus::Canceled => {}
         }
         let Some(request) = record.request else {
             return Err(not_retryable("The task's request is no longer kept."));
@@ -442,17 +431,8 @@ impl Tasks {
 
         self.forget_expired().await;
         let retry = TaskRecord {
-            id: Uuid::new_v4(),
-            route: record.route,
-            path: record.path,
-            status: TaskStatus::Pending,
-            created_at: self.now(),
-            started_at: None,
-            finished_at: None,
             retry_of: Some(record.id),
-            idempotency: None,
-            request: Some(request),
-            result: None,
+            ..TaskRecord::pending(record.route, record.path, self.now(), request)
         };
         let id = retry.id.to_string();
         self.backend().insert(retry.clone()).await?;
@@ -481,17 +461,8 @@ impl Tasks {
             .as_ref()
             .map(|idempotency| idempotency.fingerprint);
         let record = TaskRecord {
-            id: Uuid::new_v4(),
-            route: scope.route.to_owned(),
-            path: scope.path.to_owned(),
-            status: TaskStatus::Pending,
-            created_at: self.now(),
-            started_at: None,
-            finished_at: None,
-            retry_of: None,
             idempotency,
-            request: Some(request),
-            result: None,
+            ..TaskRecord::pending(scope.route, scope.path, self.now(), request)
         };
         let (id, info) = (record.id, record.info());
         match self.backend().insert(record).await? {
@@ -510,8 +481,7 @@ impl Tasks {
                     .map(|idempotency| idempotency.fingerprint)
                     == fingerprint;
                 if !same {
-                    return Err(Error::new(
-                        ErrorKind::Unprocessable,
+                    return Err(Error::unprocessable(
                         "The Idempotency-Key was already used for a different request.",
                     )
                     .with_code(IDEMPOTENCY_KEY_REUSED));
@@ -565,13 +535,7 @@ impl Tasks {
         let Ok(_permit) = Arc::clone(&self.inner.running).acquire_owned().await else {
             return;
         };
-        let start = TaskUpdate {
-            status: TaskStatus::Running,
-            started_at: Some(self.now()),
-            finished_at: None,
-            result: None,
-            drop_request: false,
-        };
+        let start = TaskUpdate::start(self.now());
         match self.backend().update(id, PENDING, start).await {
             Ok(Some((before, after))) => self.transitioned(before, &after),
             // Cancelled meanwhile.
@@ -613,13 +577,7 @@ impl Tasks {
             let error = Error::internal("the task's request is not kept");
             return self.finish(id, PENDING, store_error(&error)).await;
         };
-        let router = self
-            .inner
-            .router
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .upgrade();
-        let Some(router) = router else {
+        let Some(router) = self.router() else {
             let error = Error::unavailable("The task cannot run: the server is not running.");
             return self.finish(id, PENDING, store_error(&error)).await;
         };
@@ -638,13 +596,7 @@ impl Tasks {
 
     /// Cancels an unfinished task; `None` if it has finished.
     async fn cancel_record(&self, id: Uuid) -> Result<Option<TaskInfo>> {
-        let update = TaskUpdate {
-            status: TaskStatus::Canceled,
-            started_at: None,
-            finished_at: Some(self.now()),
-            result: None,
-            drop_request: false,
-        };
+        let update = TaskUpdate::cancel(self.now());
         let Some((before, after)) = self.backend().update(id, UNFINISHED, update).await? else {
             return Ok(None);
         };
@@ -658,18 +610,7 @@ impl Tasks {
     /// Ends a task with a response, if its status is one of `from`: failed
     /// for an error status, completed otherwise.
     async fn finish(&self, id: Uuid, from: &'static [TaskStatus], result: StoredResponse) {
-        let status = if result.status.is_client_error() || result.status.is_server_error() {
-            TaskStatus::Failed
-        } else {
-            TaskStatus::Completed
-        };
-        let update = TaskUpdate {
-            status,
-            started_at: None,
-            finished_at: Some(self.now()),
-            result: Some(result),
-            drop_request: status == TaskStatus::Completed,
-        };
+        let update = TaskUpdate::finish(self.now(), result);
         match self.backend().update(id, from, update).await {
             Ok(Some((before, after))) => self.transitioned(before, &after),
             Ok(None) => {}
@@ -763,6 +704,15 @@ impl Tasks {
         &*self.inner.settings.store
     }
 
+    /// The application, unless it has been dropped.
+    fn router(&self) -> Option<Arc<axum::Router>> {
+        self.inner
+            .router
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+    }
+
     fn handles(&self) -> MutexGuard<'_, HashMap<Uuid, AbortHandle>> {
         // Every change is made whole under the lock.
         self.inner
@@ -836,11 +786,11 @@ fn not_found() -> Error {
 }
 
 fn not_finished() -> Error {
-    Error::new(ErrorKind::Conflict, "The task has not finished yet.").with_code(TASK_NOT_FINISHED)
+    Error::conflict("The task has not finished yet.").with_code(TASK_NOT_FINISHED)
 }
 
 fn not_retryable(message: &'static str) -> Error {
-    Error::new(ErrorKind::Conflict, message).with_code(TASK_NOT_RETRYABLE)
+    Error::conflict(message).with_code(TASK_NOT_RETRYABLE)
 }
 
 fn interrupted_error() -> Error {

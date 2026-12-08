@@ -11,8 +11,10 @@ and this project adheres to
 ### Added
 
 - Workspace scaffolding: the `twite`, `twite-core`, `twite-config`,
-  `twite-runtime`, `twite-macros` and `twite-cli` crates, CI, security and
-  release workflows, and the book.
+  `twite-runtime`, `twite-macros`, `twite-sqlite` and `twite-cli` crates, CI,
+  security and release workflows, and the book.
+- Examples, one feature each: `hello`, `models`, `batching`, `tasks`,
+  `streaming`, `uploads` and `config`.
 - `twite-macros`: `#[derive(FromMultipart)]`, re-exported by
   `twite-runtime` with the `macros` feature, with serde-style attributes:
   `rename`, `limit = "50 MiB"`, `content_type = "image/*"` and `default` on
@@ -20,11 +22,13 @@ and this project adheres to
   `twite` turns on `multipart` and `macros` by default.
 - `twite-core`: the `Error` type (kind, code and message, serializable), its
   `ErrorKind` and a `Result` alias. With the `axum` feature, `Error` implements
-  `IntoResponse` and converts from axum's extractor rejections.
+  `IntoResponse` and converts from axum's extractor rejections, and with the
+  `multipart` feature from its multipart ones.
   `check::Check`, what health probes watch, with its `check::CheckStatus`:
   starting, up or failed; `check::from_fn` makes one from a closure.
-- `twite-sqlite`: `SqliteStore`, a task store in a SQLite database, so tasks
-  survive restarts, opened at a path or with `SqliteStore::from_config` from
+- `twite-sqlite`: `SqliteStore`, a task store in a SQLite database through
+  diesel, with its table made by embedded migrations, so tasks survive
+  restarts, opened at a path or with `SqliteStore::from_config` from
   the `[sqlite]` section. `twite` re-exports it as `twite::sqlite` with the
   `sqlite` feature.
 - `twite-config`: `Config`, a service's settings as a document of sections,
@@ -49,14 +53,14 @@ and this project adheres to
     default `endpoint::Limits` (a 60-second timeout and a 2 MiB body size
     limit unless set, and an optional concurrency limit), and `config(..)`
     applies `[server]` over those limits, and route and batch overrides;
-    merging or nesting a router with these settings panics. Converting it into an
-    `axum::Router` builds the whole application, and resumes the pending
-    tasks a durable store kept;
+    merging or nesting a router with these settings panics. Converting it
+    into an `axum::Router` builds the whole application, and resumes the
+    pending tasks a durable store kept;
   - `extract`: `Json`, `Path` and `Query` whose rejection is a Twite error;
   - `handler`: the `not_found` and `method_not_allowed` fallbacks;
   - `middleware`: `handle_error` for middleware errors (timeouts, load
     shedding), `CatchPanicLayer` for panics, and `Layers`, the usual layers
-    of an application: telemetry around the panic handler;
+    of an application: `TelemetryLayer` around `CatchPanicLayer`;
   - `batch`: `batch(f)` and `batch_blocking(f)` turn a batch function
     (`Batch<In>`, optionally after `State<T>`, to `Batch<Out>`) into an
     endpoint that batches concurrent requests; `BatchLayer` does the same
@@ -97,12 +101,12 @@ and this project adheres to
     fails, `model_failed`, with the cause logged once. A handle is a
     `Check`: up once loaded, failed if it failed to load;
   - `response`: `Sse` (Server-Sent Events, with `response::sse::{Event,
-    End}`) and `Ndjson` (newline-delimited JSON) responses from a stream of results. An error before the first
-    item is an ordinary error response; an error after it ends the stream
+    End}`) and `Ndjson` (newline-delimited JSON) responses from a stream of
+    results. An error before the first item is an ordinary error response; an error after it ends the stream
     with an error message (`event: error`, or an `{"error": …}` line). SSE
     streams end with a configurable `End` marker (`event: done` by default)
     and send keep-alive comments; `Sse::events` takes `Event`s with names
-    and ids. HTTP metrics now measure requests until their body is sent;
+    and ids. HTTP metrics measure requests until their body is sent;
   - `extract::multipart` (the `multipart` feature): `Multipart<T>` reads a
     `multipart/form-data` request into a `FromMultipart` type, field by
     field with `FromField` (text, numbers, `Bytes`, `Json<T>`, and files as
@@ -133,8 +137,7 @@ and this project adheres to
     handle from the state, and do not compile if the state holds none;
   - `serve(listener, app)`: `axum::serve` with a graceful shutdown on
     Ctrl+C or `SIGTERM` (`shutdown_signal`), or on a signal of its own;
-  - `telemetry::TelemetryLayer` (request ids, spans and HTTP metrics),
-    `middleware::CatchPanicLayer` and `middleware::Layers`, the two together.
+  - `telemetry::TelemetryLayer`: request ids, spans and HTTP metrics.
     With the `prometheus` feature (on by default in `twite`),
     `telemetry::Prometheus::install` installs a recorder and `routes()`
     serves `/metrics`.

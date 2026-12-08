@@ -11,6 +11,8 @@ Thumbs.db
 
 # Rust
 debug/
+# Taken by the diesel CLI while it generates a migration
+.diesel_lock
 target/
 **/*.rs.bk
 *.pdb

@@ -289,17 +289,13 @@ mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use axum::extract::FromRef;
-    use axum::http::{Method, StatusCode};
+    use axum::http::StatusCode;
     use twite_core::check::{self, Check, CheckStatus};
 
     use super::{NOT_LIVE, NOT_READY, Probes};
     use crate::Router;
     use crate::extract::ModelHandle;
-    use crate::testing::{Reply, request, send};
-
-    async fn get(app: &axum::Router, path: &str) -> Reply {
-        send(app, request(Method::GET, path, None)).await
-    }
+    use crate::testing::get;
 
     /// A check whose status the test sets: 0 starting, 1 up, 2 failed.
     fn switch(name: &'static str) -> (Arc<AtomicU8>, impl Check + 'static) {

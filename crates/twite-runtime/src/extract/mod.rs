@@ -182,7 +182,7 @@ mod tests {
     use std::collections::HashMap;
 
     use axum::body::to_bytes;
-    use axum::http::{Method, StatusCode};
+    use axum::http::StatusCode;
     use axum::response::IntoResponse as _;
     use axum::routing::{get, post};
     use serde::Deserialize;
@@ -217,45 +217,34 @@ mod tests {
             )
     }
 
-    async fn call(method: Method, uri: &str, body: Option<&'static str>) -> (StatusCode, Value) {
-        let reply = testing::send(&app(), testing::request(method, uri, body)).await;
-        (reply.status, reply.body)
-    }
-
     #[tokio::test]
     async fn valid_requests_are_extracted() {
-        assert_eq!(
-            call(Method::POST, "/count", Some(r#"{"texts": ["a", "b"]}"#)).await,
-            (StatusCode::OK, json!(2)),
-        );
-        assert_eq!(
-            call(Method::GET, "/users/7", None).await,
-            (StatusCode::OK, json!(7))
-        );
-        assert_eq!(
-            call(Method::GET, "/list?page=3", None).await,
-            (StatusCode::OK, json!(3))
-        );
+        let reply = testing::post(&app(), "/count", r#"{"texts": ["a", "b"]}"#).await;
+        assert_eq!((reply.status, reply.body), (StatusCode::OK, json!(2)));
+        let reply = testing::get(&app(), "/users/7").await;
+        assert_eq!((reply.status, reply.body), (StatusCode::OK, json!(7)));
+        let reply = testing::get(&app(), "/list?page=3").await;
+        assert_eq!((reply.status, reply.body), (StatusCode::OK, json!(3)));
     }
 
     #[tokio::test]
     async fn rejections_are_twite_errors() {
-        let (status, body) = call(Method::POST, "/count", Some("{not json")).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["kind"], "invalid_input");
+        let reply = testing::post(&app(), "/count", "{not json").await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.body["kind"], "invalid_input");
 
-        let (status, body) = call(Method::POST, "/count", Some(r#"{"texts": ["a", 1]}"#)).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(body["kind"], "unprocessable");
-        assert!(body["message"].as_str().unwrap().contains("texts[1]"));
+        let reply = testing::post(&app(), "/count", r#"{"texts": ["a", 1]}"#).await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(reply.body["kind"], "unprocessable");
+        assert!(reply.body["message"].as_str().unwrap().contains("texts[1]"));
 
-        let (status, body) = call(Method::GET, "/users/seven", None).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["kind"], "invalid_input");
+        let reply = testing::get(&app(), "/users/seven").await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.body["kind"], "invalid_input");
 
-        let (status, body) = call(Method::GET, "/list?page=x", None).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["kind"], "invalid_input");
+        let reply = testing::get(&app(), "/list?page=x").await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.body["kind"], "invalid_input");
     }
 
     #[tokio::test]

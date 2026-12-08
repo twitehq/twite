@@ -303,8 +303,7 @@ mod tests {
     use tokio::time::Instant;
 
     use super::{Adaptive, Decision, Fixed, QueueView, Schedule, ScheduleExt as _};
-
-    const MS: Duration = Duration::from_millis(1);
+    use crate::batch::test_support::MS;
 
     /// An adaptive schedule whose batches of `n` take `10 + n` ms.
     fn adaptive(max_latency: Duration) -> Adaptive {

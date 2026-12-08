@@ -15,7 +15,6 @@ publish = { workspace = true }
 
 authors = { workspace = true }
 repository = { workspace = true }
-documentation = { workspace = true }
 
 [package.metadata.docs.rs]
 all-features = true
@@ -24,11 +23,11 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = []
 
-# `Server::prometheus`, which serves metrics at `/metrics`
+# `telemetry::Prometheus`, which serves metrics at `/metrics`
 prometheus = ["dep:metrics-exporter-prometheus"]
 
 # `extract::Multipart`, `File` and `TempFile`, for uploads
-multipart = ["axum/multipart", "dep:tempfile", "tokio/fs", "tokio/io-util"]
+multipart = ["axum/multipart", "twite-core/multipart", "dep:tempfile", "tokio/fs", "tokio/io-util"]
 
 # `#[derive(FromMultipart)]`
 macros = ["dep:twite-macros"]

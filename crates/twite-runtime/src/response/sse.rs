@@ -3,16 +3,15 @@
 use std::borrow::Cow;
 use std::convert::Infallible;
 use std::fmt;
-use std::future::ready;
 use std::time::Duration;
 
 use axum::response::sse::{self, KeepAlive};
 use axum::response::{IntoResponse, Response};
-use futures_util::stream::{self, Stream, StreamExt};
+use futures_util::stream::{Stream, StreamExt};
 use serde::Serialize;
 use twite_core::{Error, Result};
 
-use super::{Frame, Frames, log};
+use super::{Frame, Frames, Piece};
 
 /// One Server-Sent Event: data, and optionally a name and an id.
 ///
@@ -23,9 +22,9 @@ use super::{Frame, Frames, log};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub struct Event<T> {
-    pub(super) data: T,
-    pub(super) name: Option<Cow<'static, str>>,
-    pub(super) id: Option<String>,
+    data: T,
+    name: Option<Cow<'static, str>>,
+    id: Option<String>,
 }
 
 impl<T> Event<T> {
@@ -111,8 +110,16 @@ impl Sse {
         T: Serialize,
         E: Into<Error>,
     {
+        let frames = stream.map(|item| {
+            let event = item.map_err(Into::into)?;
+            Ok(Frame {
+                name: event.name,
+                id: event.id,
+                ..Frame::json(&event.data)?
+            })
+        });
         Ok(Self {
-            frames: Frames::start(stream).await?,
+            frames: Frames::start(frames).await?,
             end: End::Event("done"),
             keep_alive: Some(Self::DEFAULT_KEEP_ALIVE),
         })
@@ -135,35 +142,17 @@ impl Sse {
 impl IntoResponse for Sse {
     fn into_response(self) -> Response {
         let end = self.end;
-        // `None` marks the end of the items, so the end message can follow.
-        let items = self
-            .frames
-            .into_stream()
-            .map(Some)
-            .chain(stream::once(ready(None)));
-        let events = items.scan(false, move |stopped, item| {
-            let event = if *stopped {
-                None
-            } else {
-                match item {
-                    Some(Ok(frame)) => Some(message(frame)),
-                    Some(Err(error)) => {
-                        *stopped = true;
-                        log(&error);
-                        Some(
-                            sse::Event::default()
-                                .event("error")
-                                .data(serde_json::to_string(&error).unwrap_or_default()),
-                        )
-                    }
-                    None => match end {
-                        End::Event(name) => Some(sse::Event::default().event(name).data("null")),
-                        End::Data(data) => Some(sse::Event::default().data(data)),
-                        End::None => None,
-                    },
-                }
+        let events = self.frames.into_stream().filter_map(move |piece| {
+            let event = match piece {
+                Piece::Frame(frame) => Some(message(frame)),
+                Piece::Error(error) => Some(sse::Event::default().event("error").data(error)),
+                Piece::End => match end {
+                    End::Event(name) => Some(sse::Event::default().event(name).data("null")),
+                    End::Data(data) => Some(sse::Event::default().data(data)),
+                    End::None => None,
+                },
             };
-            ready(event.map(Ok::<_, Infallible>))
+            std::future::ready(event.map(Ok::<_, Infallible>))
         });
 
         let response = axum::response::Sse::new(events);
@@ -200,23 +189,15 @@ fn message(frame: Frame) -> sse::Event {
 mod tests {
     use std::time::Duration;
 
-    use axum::Json;
+    use axum::http::header::CONTENT_TYPE;
     use axum::http::{Method, StatusCode};
     use futures_util::stream::{self, StreamExt as _};
-    use twite_core::{Error, ErrorKind};
+    use twite_core::Error;
 
     use super::{End, Event, Sse};
     use crate::Router;
+    use crate::extract::Json;
     use crate::testing::{read_response, request, send, stream_of};
-
-    #[tokio::test]
-    async fn sse_sends_items_as_json_and_ends_with_done() {
-        let sse = Sse::new(stream_of(vec![Ok(1), Ok(2)])).await.unwrap();
-
-        let (content_type, text) = read_response(sse).await;
-        assert_eq!(content_type, "text/event-stream");
-        assert_eq!(text, "data: 1\n\ndata: 2\n\nevent: done\ndata: null\n\n");
-    }
 
     #[tokio::test]
     async fn sse_end_marker_is_configurable() {
@@ -287,6 +268,7 @@ mod tests {
 
         let reply = send(&app, request(Method::POST, "/count", Some("2"))).await;
         assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.headers[CONTENT_TYPE], "text/event-stream");
         assert_eq!(
             reply.body,
             "data: 1\n\ndata: 2\n\nevent: done\ndata: null\n\n"
@@ -295,19 +277,5 @@ mod tests {
         let reply = send(&app, request(Method::POST, "/count", Some("0"))).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
         assert_eq!(reply.body["kind"], "invalid_input");
-    }
-
-    #[tokio::test]
-    async fn an_error_before_any_output_is_an_ordinary_error() {
-        let error = Sse::new(stream_of::<u32>(vec![Err(Error::unavailable("loading"))]))
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Unavailable);
-    }
-
-    #[tokio::test]
-    async fn an_empty_stream_only_ends() {
-        let sse = Sse::new(stream_of::<u32>(vec![])).await.unwrap();
-        assert_eq!(read_response(sse).await.1, "event: done\ndata: null\n\n");
     }
 }

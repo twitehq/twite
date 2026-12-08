@@ -84,6 +84,7 @@ pub use self::limits::{GIB, KIB, Limits, MIB};
 /// `K` is the kind of endpoint, whose own settings, such as a batch's
 /// [`max_batch_size`](Self::max_batch_size), are methods of
 /// `Endpoint<K>` too.
+#[derive(Clone)]
 #[must_use]
 pub struct Endpoint<K> {
     pub(crate) kind: K,
@@ -142,15 +143,6 @@ impl<K> Endpoint<K> {
     pub fn limits(mut self, limits: Limits) -> Self {
         self.limits = limits.over(self.limits);
         self
-    }
-}
-
-impl<K: Clone> Clone for Endpoint<K> {
-    fn clone(&self) -> Self {
-        Self {
-            kind: self.kind.clone(),
-            limits: self.limits,
-        }
     }
 }
 
@@ -223,8 +215,8 @@ pub trait IntoEndpoint<M, S>: Sized {
 pub struct EndpointRoutes<S> {
     pub(crate) handler: MethodRouter<S>,
     pub(crate) limits: Limits,
-    /// Routes that come with it, such as a task's, and their paths.
-    pub(crate) extra: Option<(Vec<String>, axum::Router<S>)>,
+    /// Routes that come with it, such as a task's.
+    pub(crate) extra: Option<axum::Router<S>>,
 }
 
 impl<S> EndpointRoutes<S> {

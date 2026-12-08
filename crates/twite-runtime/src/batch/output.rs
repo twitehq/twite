@@ -65,15 +65,11 @@ where
 /// The same error for every request of a batch. The first keeps the source;
 /// the others are copies without it, so the cause is logged once.
 pub(super) fn replicate<T>(error: Error, len: usize) -> Vec<Result<T>> {
-    let mut results = Vec::with_capacity(len);
-    if len == 0 {
-        return results;
-    }
-    for _ in 1..len {
-        results.push(Err(copy(&error)));
-    }
-    results.insert(0, Err(error));
-    results
+    let template = copy(&error);
+    std::iter::once(Err(error))
+        .chain(std::iter::repeat_with(|| Err(copy(&template))))
+        .take(len)
+        .collect()
 }
 
 /// An [`Internal`](twite_core::ErrorKind::Internal) error for every request of

@@ -147,6 +147,8 @@ impl<F, T> Batched<F, T> {
     where
         S: Schedule + Clone + Sync,
     {
+        // The schedules the configuration may replace. Keep in sync with
+        // those `configure` builds and `batch` defaults to.
         let built_in = [
             TypeId::of::<Adaptive>(),
             TypeId::of::<Fixed>(),
@@ -163,11 +165,65 @@ impl<F, T> Batched<F, T> {
     /// clones made before keep theirs.
     fn with_layer(self, change: impl FnOnce(BatchLayer<(), ()>) -> BatchLayer<(), ()>) -> Self {
         Self {
-            function: self.function,
             layer: change(self.layer),
-            custom_schedule: self.custom_schedule,
             batcher: Arc::default(),
-            marker: PhantomData,
+            ..self
+        }
+    }
+
+    /// The handler's batcher, started with `state` on first use, named after
+    /// the route of that first request, and configured for that route.
+    fn batcher<S>(
+        &self,
+        state: &S,
+        route: &str,
+        config: Option<&RouterConfig>,
+    ) -> Batcher<F::Input, F::Output>
+    where
+        F: BatchFn<T, S>,
+        S: Clone + Send + Sync + 'static,
+    {
+        self.batcher
+            .get_or_init(|| {
+                let layer = self.configure(self.layer.cast().name(route), route, config);
+                let batcher = self.function.clone().into_batcher(state.clone(), layer);
+                Box::new(batcher)
+            })
+            .downcast_ref::<Batcher<F::Input, F::Output>>()
+            .expect("a handler's batcher has the handler's input and output types")
+            .clone()
+    }
+
+    /// Applies the configuration for `route` over the settings from code;
+    /// see [`BatchConfig`](crate::config::BatchConfig).
+    fn configure<In, Out>(
+        &self,
+        mut layer: BatchLayer<In, Out>,
+        route: &str,
+        config: Option<&RouterConfig>,
+    ) -> BatchLayer<In, Out> {
+        let Some(config) = config else {
+            return layer;
+        };
+        let settings = config.batch_for(route);
+        if let Some(max_batch_size) = settings.max_batch_size {
+            layer = layer.max_batch_size(max_batch_size.get());
+        }
+        if let Some(max_queue) = settings.max_queue {
+            layer = layer.max_queue(max_queue.get());
+        }
+        if self.custom_schedule {
+            return layer;
+        }
+        // `warm_up` alone keeps the code's schedule: it only sets the warm-up
+        // of a configured one.
+        let warm_up = settings.warm_up.unwrap_or(3);
+        match (settings.max_wait, settings.max_latency) {
+            (Some(max_wait), _) => layer.schedule(Fixed::new(max_wait).warm_up(warm_up)),
+            (None, Some(max_latency)) => {
+                layer.schedule(Adaptive::new(max_latency).warm_up(warm_up))
+            }
+            (None, None) => layer,
         }
     }
 }
@@ -234,79 +290,20 @@ where
 
     fn call(self, request: Request, state: S) -> Self::Future {
         Box::pin(async move {
-            let route =
-                crate::telemetry::route(request.extensions().get::<MatchedPath>()).to_owned();
-            let config = request.extensions().get::<Arc<RouterConfig>>().cloned();
+            // The route and configuration are read only to start the batcher.
+            let extensions = request.extensions();
+            let route = crate::telemetry::route(extensions.get::<MatchedPath>());
+            let config = extensions.get::<Arc<RouterConfig>>().map(AsRef::as_ref);
+            let mut batcher = self.0.batcher(&state, route, config);
             let input = match F::Input::from_request(request, &state).await {
                 Ok(input) => input,
                 Err(rejection) => return rejection.into_response(),
             };
-            let mut batcher = self.0.batcher(&state, &route, config.as_deref());
             match batcher.call(input).await {
                 Ok(output) => output.into_response(),
                 Err(error) => error.into_response(),
             }
         })
-    }
-}
-
-impl<F, T> Batched<F, T> {
-    /// The handler's batcher, started with `state` on first use, named after
-    /// the route of that first request, and configured for that route.
-    fn batcher<S>(
-        &self,
-        state: &S,
-        route: &str,
-        config: Option<&RouterConfig>,
-    ) -> Batcher<F::Input, F::Output>
-    where
-        F: BatchFn<T, S>,
-        S: Clone + Send + Sync + 'static,
-    {
-        self.batcher
-            .get_or_init(|| {
-                let layer = self.configure(self.layer.cast().name(route), route, config);
-                let batcher = self.function.clone().into_batcher(state.clone(), layer);
-                Box::new(batcher)
-            })
-            .downcast_ref::<Batcher<F::Input, F::Output>>()
-            .expect("a handler's batcher has the handler's input and output types")
-            .clone()
-    }
-}
-
-impl<F, T> Batched<F, T> {
-    /// Applies the configuration for `route` over the settings from code;
-    /// see [`BatchConfig`](crate::config::BatchConfig).
-    fn configure<In, Out>(
-        &self,
-        mut layer: BatchLayer<In, Out>,
-        route: &str,
-        config: Option<&RouterConfig>,
-    ) -> BatchLayer<In, Out> {
-        let Some(config) = config else {
-            return layer;
-        };
-        let settings = config.batch_for(route);
-        if let Some(max_batch_size) = settings.max_batch_size {
-            layer = layer.max_batch_size(max_batch_size.get());
-        }
-        if let Some(max_queue) = settings.max_queue {
-            layer = layer.max_queue(max_queue.get());
-        }
-        if self.custom_schedule {
-            return layer;
-        }
-        // `warm_up` alone keeps the code's schedule: it only sets the warm-up
-        // of a configured one.
-        let warm_up = settings.warm_up.unwrap_or(3);
-        match (settings.max_wait, settings.max_latency) {
-            (Some(max_wait), _) => layer.schedule(Fixed::new(max_wait).warm_up(warm_up)),
-            (None, Some(max_latency)) => {
-                layer.schedule(Adaptive::new(max_latency).warm_up(warm_up))
-            }
-            (None, None) => layer,
-        }
     }
 }
 
@@ -457,24 +454,19 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::sync::Arc;
 
     use axum::Json;
     use axum::extract::{Request, State};
     use axum::http::{Method, StatusCode};
     use serde_json::Value;
-    use tokio::time::Instant;
     use twite_core::{Error, Result};
 
-    use crate::Router;
-    use crate::batch::{Batch, Decision, Fixed, QueueView, Schedule, batch, batch_blocking};
+    use crate::batch::test_support::{FullOnly, MS, Sizes};
+    use crate::batch::{Batch, Fixed, batch, batch_blocking};
     use crate::config::Config;
-    use crate::testing::{self, request};
-
-    const MS: Duration = Duration::from_millis(1);
-
-    type Sizes = Arc<Mutex<Vec<usize>>>;
+    use crate::endpoint::IntoEndpoint;
+    use crate::{Router, testing};
 
     /// Doubles each request's number, recording the size of every batch.
     async fn double(
@@ -648,9 +640,9 @@ mod tests {
             .with_state(handle.clone())
             .into();
 
-        let responses = send_all(&app, vec![post_json("/scale", "2")]).await;
-        assert_eq!(responses[0].0, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(responses[0].1["code"], MODEL_LOADING);
+        let reply = testing::post(&app, "/scale", "2").await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reply.body["code"], MODEL_LOADING);
 
         handle.set(Factor(3)).ok().unwrap();
         let responses = send_all(
@@ -672,7 +664,7 @@ mod tests {
         let (first, second) = (Sizes::default(), Sizes::default());
         let (first_app, second_app) = (app(&first), app(&second));
 
-        send_all(&first_app, vec![post_json("/double", "1")]).await;
+        testing::post(&first_app, "/double", "1").await;
         send_all(
             &second_app,
             vec![post_json("/double", "1"), post_json("/double", "2")],
@@ -702,7 +694,7 @@ mod tests {
     /// served with `config`, and returns the batch sizes.
     async fn batch_sizes<E, M>(endpoint: E, config: &str, count: u32) -> Vec<usize>
     where
-        E: crate::endpoint::IntoEndpoint<M, Sizes>,
+        E: IntoEndpoint<M, Sizes>,
     {
         let sizes = Sizes::default();
         let app = axum::Router::from(
@@ -714,25 +706,17 @@ mod tests {
         );
 
         let requests = (0..count)
-            .map(|n| request(Method::POST, "/b", Some(&n.to_string())))
+            .map(|n| post_json("/b", &n.to_string()))
             .collect();
-        let replies = testing::send_all(&app, requests).await;
-        assert!(replies.iter().all(|reply| reply.status.is_success()));
+        let responses = send_all(&app, requests).await;
+        assert!(responses.iter().all(|(status, _)| status.is_success()));
         sizes.lock().unwrap().clone()
-    }
-
-    async fn record(
-        axum::extract::State(sizes): axum::extract::State<Sizes>,
-        Batch(inputs): Batch<Json<u32>>,
-    ) -> Batch<Json<u32>> {
-        sizes.lock().unwrap().push(inputs.len());
-        inputs.into_iter().collect()
     }
 
     #[tokio::test(start_paused = true)]
     async fn configured_sizes_override_the_code() {
         let sizes = batch_sizes(
-            batch(record).schedule(Fixed::new(MS * 10)),
+            batch(double).schedule(Fixed::new(MS * 10)),
             "[routes.\"/b\".batch]\nmax_batch_size = 2",
             3,
         )
@@ -745,7 +729,7 @@ mod tests {
     async fn a_configured_schedule_replaces_the_code_one() {
         // The code's default warm-up would run batches of 1 and 2; a fixed
         // schedule without warm-up takes all three in one.
-        let sizes = batch_sizes(batch(record), "[batch]\nmax_wait = \"5ms\"\nwarm_up = 0", 3).await;
+        let sizes = batch_sizes(batch(double), "[batch]\nmax_wait = \"5ms\"\nwarm_up = 0", 3).await;
 
         assert_eq!(sizes, [3]);
     }
@@ -754,7 +738,7 @@ mod tests {
     async fn a_configured_warm_up_alone_keeps_the_code_schedule() {
         // Still `Fixed`, so the three requests share one batch.
         let sizes = batch_sizes(
-            batch(record).schedule(Fixed::new(MS * 10)),
+            batch(double).schedule(Fixed::new(MS * 10)),
             "[batch]\nwarm_up = 5",
             3,
         )
@@ -765,22 +749,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_custom_schedule_keeps_its_own_but_takes_configured_sizes() {
-        /// Runs only full batches.
-        #[derive(Clone)]
-        struct FullOnly;
-
-        impl Schedule for FullOnly {
-            fn decide(&mut self, queue: &QueueView, _: Instant) -> Decision {
-                if queue.len >= queue.max_batch_size {
-                    Decision::Run(queue.max_batch_size)
-                } else {
-                    Decision::Wait
-                }
-            }
-        }
-
         let sizes = batch_sizes(
-            batch(record).schedule(FullOnly),
+            batch(double).schedule(FullOnly),
             "[batch]\nmax_wait = \"5ms\"\nmax_batch_size = 2",
             4,
         )

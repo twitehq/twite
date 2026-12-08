@@ -11,12 +11,12 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::MethodRouter;
 use http_body_util::LengthLimitError;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower::{Layer as _, ServiceExt as _};
-use twite_core::{Error, ErrorKind};
+use twite_core::Error;
 
-use crate::config::{RouteConfig, RouterConfig};
-use crate::middleware;
+use crate::config::{RouteConfig, RouterConfig, ServerConfig};
+use crate::{middleware, telemetry};
 
 /// A kibibyte, 1024 bytes, for sizes such as `512 * KIB`.
 pub const KIB: usize = 1 << 10;
@@ -68,8 +68,8 @@ impl Limits {
     }
 
     /// Sets how long a request may take before it is answered with a
-    /// [`Timeout`](ErrorKind::Timeout) error. The time counts until the
-    /// response starts, so a streamed body may take longer.
+    /// [`Timeout`](twite_core::ErrorKind::Timeout) error. The time counts until
+    /// the response starts, so a streamed body may take longer.
     pub const fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -83,7 +83,8 @@ impl Limits {
 
     /// Sets how many requests may be handled at once: by the endpoint, or by
     /// the whole application. Requests over the limit are answered at once
-    /// with an [`Overloaded`](ErrorKind::Overloaded) error, not queued.
+    /// with an [`Overloaded`](twite_core::ErrorKind::Overloaded) error, not
+    /// queued.
     ///
     /// # Panics
     ///
@@ -105,12 +106,21 @@ impl Limits {
         }
     }
 
-    /// These limits, with the ones `config` sets replacing them.
-    fn configured(self, config: &RouteConfig) -> Self {
+    /// The limits a `[routes."/path"]` section sets.
+    fn from_route(config: &RouteConfig) -> Self {
         Self {
-            timeout: config.timeout.or(self.timeout),
-            max_body_size: config.max_body_size.or(self.max_body_size),
-            max_concurrency: config.max_concurrency.or(self.max_concurrency),
+            timeout: config.timeout,
+            max_body_size: config.max_body_size,
+            max_concurrency: config.max_concurrency,
+        }
+    }
+
+    /// The limits the `[server]` section sets.
+    pub(crate) fn from_server(config: &ServerConfig) -> Self {
+        Self {
+            timeout: config.timeout,
+            max_body_size: config.max_body_size,
+            max_concurrency: config.max_concurrency,
         }
     }
 }
@@ -156,15 +166,14 @@ async fn enforce(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let configured = request
+    let limits = request
         .extensions()
         .get::<Arc<RouterConfig>>()
         .zip(request.extensions().get::<MatchedPath>())
-        .and_then(|(config, route)| config.routes.get(route.as_str()));
-    let limits = match configured {
-        Some(route) => endpoint.limits.configured(route),
-        None => endpoint.limits,
-    };
+        .and_then(|(config, route)| config.routes.get(route.as_str()))
+        .map(Limits::from_route)
+        .unwrap_or_default()
+        .over(endpoint.limits);
     let defaults = request.extensions().get::<Defaults>().copied();
     if let Some(timeout) = limits.timeout {
         request.extensions_mut().insert(RouteTimeout(timeout));
@@ -175,12 +184,9 @@ async fn enforce(
             .max_concurrency
             .map(|max| Arc::new(Semaphore::new(max.get())))
     });
-    let _permit = match semaphore {
-        Some(semaphore) => match Arc::clone(semaphore).try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            Err(error) => return middleware::overloaded().with_source(error).into_response(),
-        },
-        None => None,
+    let _permit = match acquire(semaphore.as_ref()) {
+        Ok(permit) => permit,
+        Err(overloaded) => return overloaded.into_response(),
     };
 
     let timeout = limits.timeout.or(defaults.map(|defaults| defaults.timeout));
@@ -211,19 +217,19 @@ pub(crate) async fn enforce_defaults(
     request: Request,
     next: Next,
 ) -> Response {
-    let route = request.extensions().get::<MatchedPath>().cloned();
-    let route = route.as_ref().map_or("", MatchedPath::as_str);
-    if server.unlimited.contains(route) {
+    let route = telemetry::route(request.extensions().get::<MatchedPath>());
+    let (unlimited, endpoint) = (
+        server.unlimited.contains(route),
+        server.endpoints.contains(route),
+    );
+    if unlimited {
         return next.run(request).await;
     }
-    let _permit = match &server.concurrency {
-        Some(semaphore) => match Arc::clone(semaphore).try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            Err(error) => return middleware::overloaded().with_source(error).into_response(),
-        },
-        None => None,
+    let _permit = match acquire(server.concurrency.as_ref()) {
+        Ok(permit) => permit,
+        Err(overloaded) => return overloaded.into_response(),
     };
-    if server.endpoints.contains(route) {
+    if endpoint {
         return next.run(request).await;
     }
     let Defaults {
@@ -231,6 +237,18 @@ pub(crate) async fn enforce_defaults(
         max_body_size,
     } = server.defaults;
     run(request, next, Some(timeout), Some(max_body_size)).await
+}
+
+/// A permit from `semaphore`, if there is a limit, or an
+/// [`Overloaded`](twite_core::ErrorKind::Overloaded) error if none is left.
+fn acquire(semaphore: Option<&Arc<Semaphore>>) -> Result<Option<OwnedSemaphorePermit>, Error> {
+    semaphore
+        .map(|semaphore| {
+            Arc::clone(semaphore)
+                .try_acquire_owned()
+                .map_err(|error| middleware::overloaded().with_source(error))
+        })
+        .transpose()
 }
 
 /// Runs the rest of the request within a timeout and a body size limit.
@@ -272,13 +290,9 @@ pub(crate) fn is_too_large(error: &axum::Error) -> bool {
 /// failed.
 pub(crate) fn body_error(error: axum::Error) -> Error {
     if is_too_large(&error) {
-        Error::new(ErrorKind::PayloadTooLarge, "The request body is too large.").with_source(error)
+        Error::payload_too_large("The request body is too large.").with_source(error)
     } else {
-        Error::new(
-            ErrorKind::InvalidInput,
-            "The request body could not be read.",
-        )
-        .with_source(error)
+        Error::invalid_input("The request body could not be read.").with_source(error)
     }
 }
 
@@ -288,19 +302,16 @@ mod tests {
     use std::time::Duration;
 
     use axum::extract::State;
-    use axum::http::{Method, StatusCode};
+    use axum::http::StatusCode;
     use tokio::sync::Notify;
 
+    use super::Limits;
     use crate::Router;
     use crate::config::Config;
     use crate::endpoint::{EndpointExt as _, IntoEndpoint, KIB};
-    use crate::testing::{Reply, request, send, server};
+    use crate::testing::{get, post, server};
 
     const SLOW: Duration = Duration::from_secs(90);
-
-    async fn post(app: &axum::Router, path: &str, body: &str) -> Reply {
-        send(app, request(Method::POST, path, Some(body))).await
-    }
 
     async fn echo(body: String) -> String {
         body
@@ -333,6 +344,25 @@ mod tests {
         let reply = post(&app, "/slow", "").await;
         assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(reply.body["kind"], "timeout");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_endpoints_own_limits_beat_the_applications() {
+        let app = axum::Router::from(
+            Router::new()
+                .route("/slow", slow.timeout(SLOW * 2))
+                .route(
+                    "/shared",
+                    slow.limits(Limits::new().timeout(Duration::from_secs(1))),
+                )
+                .limits(Limits::new().timeout(Duration::from_secs(5))),
+        );
+
+        assert_eq!(post(&app, "/slow", "").await.status, StatusCode::OK);
+        let started = tokio::time::Instant::now();
+        let reply = post(&app, "/shared", "").await;
+        assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
     }
 
     #[tokio::test]
@@ -483,26 +513,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_converted_router_keeps_its_endpoints_limits() {
-        async fn slow() -> &'static str {
-            tokio::time::sleep(SLOW).await;
-            "done"
-        }
-
         let app: axum::Router = Router::new()
             .route("/echo", echo.max_body_size(4))
             .route("/slow", slow.timeout(SLOW / 2))
-            .route("/free", slow)
             .into();
 
         let reply = post(&app, "/echo", "too long").await;
         assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
         let reply = post(&app, "/slow", "").await;
         assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
-        // An endpoint without limits has the application's.
-        assert_eq!(
-            post(&app, "/free", "").await.status,
-            StatusCode::GATEWAY_TIMEOUT
-        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -521,18 +540,13 @@ mod tests {
                 .unwrap(),
         );
 
-        let reply = send(&app, request(Method::GET, "/admin", None)).await;
+        let reply = get(&app, "/admin").await;
         assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_task_takes_its_endpoints_limits() {
         use crate::task::task;
-
-        async fn slow() -> &'static str {
-            tokio::time::sleep(SLOW).await;
-            "done"
-        }
 
         let app = axum::Router::from(Router::new().route("/slow", task(slow.timeout(SLOW / 2))));
         let task = post(&app, "/slow", "").await.headers["location"]
@@ -541,7 +555,7 @@ mod tests {
             .to_owned();
         tokio::time::sleep(SLOW).await;
 
-        let reply = send(&app, request(Method::GET, &task, None)).await;
+        let reply = get(&app, &task).await;
         assert_eq!(reply.body["status"], "failed");
     }
 

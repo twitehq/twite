@@ -71,20 +71,20 @@
 
 mod blocking;
 mod endpoint;
-mod handle;
 mod items;
 mod layer;
 mod model;
 mod output;
+mod response;
 mod schedule;
 mod worker;
 
 pub use self::blocking::{Blocking, blocking};
 pub use self::endpoint::{BatchEndpoint, BatchFn, Batched, BlockingFn, batch, batch_blocking};
-pub use self::handle::ResponseFuture;
 pub use self::items::Batch;
 pub use self::layer::{BatchLayer, Batcher};
 pub use self::output::BatchOutput;
+pub use self::response::ResponseFuture;
 pub use self::schedule::{Adaptive, Decision, Fixed, QueueView, Schedule, ScheduleExt, WarmUp};
 
 /// The code of errors for requests rejected because too many are waiting.
@@ -94,3 +94,34 @@ pub const QUEUE_FULL: &str = "batch_queue_full";
 ///
 /// Such as those that cannot finish within [`Adaptive`]'s maximum latency.
 pub const LATENCY_EXCEEDED: &str = "batch_latency_exceeded";
+
+/// Helpers shared by the batching tests.
+#[cfg(test)]
+pub(super) mod test_support {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
+    use super::{Decision, QueueView, Schedule};
+
+    /// A millisecond, to write durations as `MS * n`.
+    pub(super) const MS: Duration = Duration::from_millis(1);
+
+    /// The size of every batch run, in order.
+    pub(super) type Sizes = Arc<Mutex<Vec<usize>>>;
+
+    /// A schedule that runs only full batches.
+    #[derive(Clone)]
+    pub(super) struct FullOnly;
+
+    impl Schedule for FullOnly {
+        fn decide(&mut self, queue: &QueueView, _: Instant) -> Decision {
+            if queue.len >= queue.max_batch_size {
+                Decision::Run(queue.max_batch_size)
+            } else {
+                Decision::Wait
+            }
+        }
+    }
+}

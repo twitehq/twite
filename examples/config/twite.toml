@@ -1,6 +1,6 @@
 [server]
 address = "127.0.0.1:3000"
-max_body_size = "64 KiB"   # over the code's default of 2 MiB
+max_body_size = "64 KiB"   # replaces the default of 2 MiB
 
 [greeting]
 text = "Good morning"

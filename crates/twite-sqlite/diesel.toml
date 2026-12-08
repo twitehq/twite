@@ -1,0 +1,4 @@
+# https://diesel.rs/guides/configuring-diesel-cli
+
+[migrations_directory]
+dir = "migrations/sqlite"
