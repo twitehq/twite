@@ -16,6 +16,10 @@ publish = { workspace = true }
 authors = { workspace = true }
 repository = { workspace = true }
 
+# `libsqlite3-sys` is only there to build SQLite in, for diesel.
+[package.metadata.cargo-machete]
+ignored = ["libsqlite3-sys"]
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
