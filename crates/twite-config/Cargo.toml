@@ -1,0 +1,30 @@
+# https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package]
+name = "twite-config"
+description = "Configuration for the Twite model serving framework, from TOML files and environment variables"
+readme = "./README.md"
+keywords = ["inference", "serving", "configuration", "machine-learning", "framework"]
+categories = ["config", "science"]
+
+version = { workspace = true }
+rust-version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+publish = { workspace = true }
+
+authors = { workspace = true }
+repository = { workspace = true }
+documentation = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+config-rs = { workspace = true }
+jiff = { workspace = true }
+serde = { workspace = true }
+
+[lints]
+workspace = true

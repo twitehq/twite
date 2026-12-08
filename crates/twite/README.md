@@ -20,7 +20,8 @@ The model serving framework for Rust, built on [axum][tokio-rs/axum].
 
 [tokio-rs/axum]: https://github.com/tokio-rs/axum/
 
-> **Early development.** Nothing is implemented yet.
+> **Early development.** Public APIs will change without notice between
+> releases.
 
 ## Overview
 

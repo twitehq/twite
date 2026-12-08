@@ -4,7 +4,11 @@
 resolver = "3"
 members = [
     "./crates/twite",
+    "./crates/twite-cli",
+    "./crates/twite-config",
+    "./crates/twite-core",
     "./crates/twite-macros",
+    "./crates/twite-runtime",
 ]
 
 [workspace.package]
@@ -36,5 +40,32 @@ allow_attributes_without_reason = "deny"
 # See for more details: https://github.com/rust-lang/cargo/issues/11329
 
 # Internal crates
-twite = { path = "./crates/twite", version = "0.1.0" }
+twite-config = { path = "./crates/twite-config", version = "0.1.0" }
+twite-core = { path = "./crates/twite-core", version = "0.1.0" }
 twite-macros = { path = "./crates/twite-macros", version = "0.1.0" }
+twite-runtime = { path = "./crates/twite-runtime", version = "0.1.0" }
+
+# Serialization
+serde = { version = "1.0", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+
+# HTTP
+axum = { version = "0.8", default-features = false }
+tower = { version = "0.5", default-features = false }
+tower-http = { version = "0.7", default-features = false }
+
+# Observability
+metrics = { version = "0.25", default-features = false }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
+metrics-util = { version = "0.21", default-features = false }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+# Configuration
+config-rs = { package = "config", version = "0.15", default-features = false, features = ["toml"] }
+
+# Tasks
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
+uuid = { version = "1", default-features = false, features = ["std", "v4"] }
+
+# Async runtime
+tokio = { version = "1", default-features = false }

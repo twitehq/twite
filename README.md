@@ -20,8 +20,8 @@ batching, async tasks, health checks and metrics, built on axum.
 </div>
 
 > [!WARNING]
-> **Early development.** Nothing is implemented yet, and public APIs will
-> change without notice between releases.
+> **Early development.** Public APIs will change without notice between
+> releases.
 
 ## Features
 
@@ -40,7 +40,11 @@ batching, async tasks, health checks and metrics, built on axum.
 | Crate | Description |
 |---|---|
 | [`twite`](crates/twite) | The framework |
+| [`twite-core`](crates/twite-core) | Core types such as `Error`, re-exported by `twite`; what model-library integrations depend on |
+| [`twite-runtime`](crates/twite-runtime) | Serving runtime (HTTP, batching, health, metrics), re-exported by `twite` as `twite::routing`, `twite::extract` and so on |
+| [`twite-config`](crates/twite-config) | Configuration from a TOML file and `TWITE_` environment variables, re-exported as `twite::config` |
 | [`twite-macros`](crates/twite-macros) | Procedural macros, re-exported by `twite` with the `macros` feature |
+| [`twite-cli`](crates/twite-cli) | The `twite` command-line tool |
 
 ## Contributing
 

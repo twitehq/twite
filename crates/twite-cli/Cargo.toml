@@ -1,0 +1,28 @@
+# https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package]
+name = "twite-cli"
+description = "Command-line tool for the Twite model serving framework"
+readme = "./README.md"
+keywords = ["inference", "serving", "machine-learning", "cli"]
+categories = ["command-line-utilities", "science"]
+
+version = { workspace = true }
+rust-version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+publish = { workspace = true }
+
+authors = { workspace = true }
+repository = { workspace = true }
+documentation = { workspace = true }
+
+# Installed as `twite`. Its docs are skipped: they would collide with the
+# `twite` library's at `target/doc/twite`.
+[[bin]]
+name = "twite"
+path = "src/main.rs"
+doc = false
+
+[lints]
+workspace = true

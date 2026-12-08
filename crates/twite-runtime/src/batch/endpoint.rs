@@ -1,0 +1,660 @@
+//! [`batch`] and [`batch_blocking`]: batch functions as endpoints.
+
+use std::any::{Any, TypeId};
+use std::convert::Infallible;
+use std::fmt;
+use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+
+use axum::extract::{FromRef, FromRequest, MatchedPath, Request, State};
+use axum::handler::Handler;
+use axum::response::{IntoResponse, Response};
+use tower::{Layer as _, Service as _};
+use twite_config::Config;
+
+use super::blocking::blocking;
+use super::items::Batch;
+use super::layer::{BatchLayer, Batcher};
+use super::output::BatchOutput;
+use super::schedule::{Adaptive, Fixed, Schedule, ScheduleExt as _, WarmUp};
+
+/// Turns a batch function into an endpoint that takes one request at a time.
+///
+/// A batch function is an `async fn` that takes a [`Batch<In>`], optionally
+/// after a [`State<T>`], and returns a [`BatchOutput`] such as
+/// [`Batch<Out>`] or `twite::Result<Batch<Out>>`. `In` is an extractor applied
+/// to each request, such as `Json<T>`, and `Out` is each request's response:
+///
+/// ```
+/// use std::sync::Arc;
+/// use std::time::Duration;
+///
+/// use axum::Json;
+/// use axum::extract::State;
+/// use twite_runtime::Router;
+/// use twite_runtime::batch::{Batch, Fixed, batch};
+///
+/// struct Model;
+///
+/// impl Model {
+///     fn embed(&self, text: &str) -> Vec<f32> {
+///         vec![text.len() as f32]
+///     }
+/// }
+///
+/// async fn embed(
+///     State(model): State<Arc<Model>>,
+///     Batch(texts): Batch<Json<String>>,
+/// ) -> Batch<Json<Vec<f32>>> {
+///     texts
+///         .iter()
+///         .map(|Json(text)| Json(model.embed(text)))
+///         .collect()
+/// }
+///
+/// let app: Router = Router::new()
+///     .route("/embed", batch(embed))
+///     .route(
+///         "/embed-fixed",
+///         batch(embed).schedule(Fixed::new(Duration::from_millis(5))),
+///     )
+///     .with_state(Arc::new(Model));
+/// ```
+///
+/// Each request is extracted on its own; a request whose extractor rejects
+/// it gets the rejection and never joins a batch. The rest wait for their
+/// batch, which runs the function, and get their own output, or the error
+/// for the whole batch, or a batching error (see the [module
+/// documentation](super#errors)).
+///
+/// The batcher starts on the handler's first request and is shared by its
+/// clones, so a route has one batcher; to share one between routes, register
+/// the same `batch(..)` value on both.
+pub fn batch<F, T>(function: F) -> Batched<F, T> {
+    Batched {
+        function,
+        layer: BatchLayer::default(),
+        custom_schedule: false,
+        batcher: Arc::default(),
+        marker: PhantomData,
+    }
+}
+
+/// Like [`batch`], for a blocking batch function, such as one that calls
+/// into ONNX Runtime or burn. Its batches run on a thread of their own.
+pub fn batch_blocking<F, T>(function: F) -> Batched<BlockingFn<F>, T> {
+    batch(BlockingFn(function))
+}
+
+/// A blocking batch function; see [`batch_blocking`].
+#[derive(Debug, Clone, Copy)]
+pub struct BlockingFn<F>(F);
+
+/// A batch function as an endpoint; see [`batch`]. It is an axum handler,
+/// so it also works in an `axum::Router`, as `post(batch(f))`.
+#[must_use]
+pub struct Batched<F, T> {
+    function: F,
+    layer: BatchLayer<(), ()>,
+    /// Whether the code set a schedule other than [`Adaptive`] or [`Fixed`],
+    /// which the configuration then leaves alone.
+    custom_schedule: bool,
+    /// The batcher, a `Batcher<F::Input, F::Output>`, once started.
+    batcher: Arc<OnceLock<Box<dyn Any + Send + Sync>>>,
+    marker: PhantomData<fn() -> T>,
+}
+
+impl<F, T> Batched<F, T> {
+    /// Sets the [`Schedule`]: by default, [`Adaptive`](super::Adaptive) with a
+    /// [warm-up](super::ScheduleExt::warm_up) of 3 batches.
+    pub fn schedule<S>(self, schedule: S) -> Self
+    where
+        S: Schedule + Clone + Sync,
+    {
+        let built_in = [
+            TypeId::of::<Adaptive>(),
+            TypeId::of::<Fixed>(),
+            TypeId::of::<WarmUp<Adaptive>>(),
+            TypeId::of::<WarmUp<Fixed>>(),
+        ];
+        let custom = !built_in.contains(&TypeId::of::<S>());
+        let mut batched = self.with_layer(|layer| layer.schedule(schedule));
+        batched.custom_schedule = custom;
+        batched
+    }
+
+    /// Sets the largest number of requests in one batch, 32 by default.
+    ///
+    /// # Panics
+    ///
+    /// If `max_batch_size` is 0.
+    pub fn max_batch_size(self, max_batch_size: usize) -> Self {
+        self.with_layer(|layer| layer.max_batch_size(max_batch_size))
+    }
+
+    /// Sets how many requests may wait at once, 1024 by default.
+    ///
+    /// # Panics
+    ///
+    /// If `max_queue` is 0.
+    pub fn max_queue(self, max_queue: usize) -> Self {
+        self.with_layer(|layer| layer.max_queue(max_queue))
+    }
+
+    /// Changes the settings. The handler gets a batcher of its own, so
+    /// clones made before keep theirs.
+    fn with_layer(self, change: impl FnOnce(BatchLayer<(), ()>) -> BatchLayer<(), ()>) -> Self {
+        Self {
+            function: self.function,
+            layer: change(self.layer),
+            custom_schedule: self.custom_schedule,
+            batcher: Arc::default(),
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<F: Clone, T> Clone for Batched<F, T> {
+    fn clone(&self) -> Self {
+        Self {
+            function: self.function.clone(),
+            layer: self.layer.clone(),
+            custom_schedule: self.custom_schedule,
+            batcher: Arc::clone(&self.batcher),
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<F, T> fmt::Debug for Batched<F, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Batched")
+            .field("layer", &self.layer)
+            .field("started", &self.batcher.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<F, T, S, M> Handler<(M, T), S> for Batched<F, T>
+where
+    F: BatchFn<T, S>,
+    F::Input: FromRequest<S, M>,
+    F::Output: IntoResponse,
+    S: Clone + Send + Sync + 'static,
+    T: 'static,
+    M: 'static,
+{
+    type Future = Pin<Box<dyn Future<Output = Response> + Send>>;
+
+    fn call(self, request: Request, state: S) -> Self::Future {
+        Box::pin(async move {
+            let route =
+                crate::telemetry::route(request.extensions().get::<MatchedPath>()).to_owned();
+            let config = request.extensions().get::<Arc<Config>>().cloned();
+            let input = match F::Input::from_request(request, &state).await {
+                Ok(input) => input,
+                Err(rejection) => return rejection.into_response(),
+            };
+            let mut batcher = self.batcher(&state, &route, config.as_deref());
+            match batcher.call(input).await {
+                Ok(output) => output.into_response(),
+                Err(error) => error.into_response(),
+            }
+        })
+    }
+}
+
+impl<F, T> Batched<F, T> {
+    /// The handler's batcher, started with `state` on first use, named after
+    /// the route of that first request, and configured for that route.
+    fn batcher<S>(
+        &self,
+        state: &S,
+        route: &str,
+        config: Option<&Config>,
+    ) -> Batcher<F::Input, F::Output>
+    where
+        F: BatchFn<T, S>,
+        S: Clone + Send + Sync + 'static,
+    {
+        self.batcher
+            .get_or_init(|| {
+                let layer = self.configure(self.layer.cast().name(route), route, config);
+                let batcher = self.function.clone().into_batcher(state.clone(), layer);
+                Box::new(batcher)
+            })
+            .downcast_ref::<Batcher<F::Input, F::Output>>()
+            .expect("a handler's batcher has the handler's input and output types")
+            .clone()
+    }
+}
+
+impl<F, T> Batched<F, T> {
+    /// Applies the configuration for `route` over the settings from code;
+    /// see [`BatchConfig`](twite_config::BatchConfig).
+    fn configure<In, Out>(
+        &self,
+        mut layer: BatchLayer<In, Out>,
+        route: &str,
+        config: Option<&Config>,
+    ) -> BatchLayer<In, Out> {
+        let Some(config) = config else {
+            return layer;
+        };
+        let settings = config.batch.for_route(route);
+        if let Some(max_batch_size) = settings.max_batch_size {
+            layer = layer.max_batch_size(max_batch_size.get());
+        }
+        if let Some(max_queue) = settings.max_queue {
+            layer = layer.max_queue(max_queue.get());
+        }
+        if self.custom_schedule {
+            return layer;
+        }
+        // `warm_up` alone keeps the code's schedule: it only sets the warm-up
+        // of a configured one.
+        let warm_up = settings.warm_up.unwrap_or(3);
+        match (settings.max_wait, settings.max_latency) {
+            (Some(max_wait), _) => layer.schedule(Fixed::new(max_wait).warm_up(warm_up)),
+            (None, Some(max_latency)) => {
+                layer.schedule(Adaptive::new(max_latency).warm_up(warm_up))
+            }
+            (None, None) => layer,
+        }
+    }
+}
+
+/// A function that runs a batch: an `async fn` taking a [`Batch`], optionally
+/// after a [`State`], or the same as a blocking `fn` in a [`BlockingFn`].
+///
+/// `T` tells apart the shapes of function it is implemented for; it is
+/// inferred.
+pub trait BatchFn<T, S>: Clone + Send + Sync + 'static {
+    /// The extractor applied to each request, such as `Json<T>`.
+    type Input: Send + 'static;
+    /// The response for each request.
+    type Output: Send + 'static;
+
+    /// Starts a batcher that runs this function with `state`.
+    fn into_batcher(
+        self,
+        state: S,
+        layer: BatchLayer<Self::Input, Self::Output>,
+    ) -> Batcher<Self::Input, Self::Output>;
+}
+
+impl<F, Fut, R, In, S> BatchFn<(Batch<In>,), S> for F
+where
+    F: Fn(Batch<In>) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = R> + Send + 'static,
+    R: BatchOutput + Send + 'static,
+    R::Item: Send + 'static,
+    In: Send + 'static,
+{
+    type Input = In;
+    type Output = R::Item;
+
+    fn into_batcher(self, _: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+        layer.layer(tower::service_fn(move |inputs: Vec<In>| {
+            let function = self.clone();
+            async move { Ok::<_, Infallible>(function(Batch(inputs)).await) }
+        }))
+    }
+}
+
+impl<F, Fut, R, In, St, S> BatchFn<(State<St>, Batch<In>), S> for F
+where
+    F: Fn(State<St>, Batch<In>) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = R> + Send + 'static,
+    R: BatchOutput + Send + 'static,
+    R::Item: Send + 'static,
+    In: Send + 'static,
+    St: FromRef<S> + Send + 'static,
+    S: Send + Sync + 'static,
+{
+    type Input = In;
+    type Output = R::Item;
+
+    fn into_batcher(self, state: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+        layer.layer(tower::service_fn(move |inputs: Vec<In>| {
+            let function = self.clone();
+            let shared = State(St::from_ref(&state));
+            async move { Ok::<_, Infallible>(function(shared, Batch(inputs)).await) }
+        }))
+    }
+}
+
+impl<F, R, In, S> BatchFn<(Batch<In>,), S> for BlockingFn<F>
+where
+    F: Fn(Batch<In>) -> R + Clone + Send + Sync + 'static,
+    R: BatchOutput + Send + 'static,
+    R::Item: Send + 'static,
+    In: Send + 'static,
+{
+    type Input = In;
+    type Output = R::Item;
+
+    fn into_batcher(self, _: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+        let function = self.0;
+        layer.layer(blocking(move |inputs: Vec<In>| function(Batch(inputs))))
+    }
+}
+
+impl<F, R, In, St, S> BatchFn<(State<St>, Batch<In>), S> for BlockingFn<F>
+where
+    F: Fn(State<St>, Batch<In>) -> R + Clone + Send + Sync + 'static,
+    R: BatchOutput + Send + 'static,
+    R::Item: Send + 'static,
+    In: Send + 'static,
+    St: FromRef<S> + Send + 'static,
+    S: Send + Sync + 'static,
+{
+    type Input = In;
+    type Output = R::Item;
+
+    fn into_batcher(self, state: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+        let function = self.0;
+        layer.layer(blocking(move |inputs: Vec<In>| {
+            function(State(St::from_ref(&state)), Batch(inputs))
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::Json;
+    use axum::extract::{Request, State};
+    use axum::http::{Method, StatusCode};
+    use serde_json::Value;
+    use tokio::time::Instant;
+    use twite_config::Config;
+    use twite_core::{Error, Result};
+
+    use crate::batch::{Batch, Decision, Fixed, QueueView, Schedule, batch, batch_blocking};
+    use crate::testing::{self, request};
+    use crate::{Router, Server};
+
+    const MS: Duration = Duration::from_millis(1);
+
+    type Sizes = Arc<Mutex<Vec<usize>>>;
+
+    /// Doubles each request's number, recording the size of every batch.
+    async fn double(
+        State(sizes): State<Sizes>,
+        Batch(inputs): Batch<Json<u32>>,
+    ) -> Batch<Json<u32>> {
+        sizes.lock().unwrap().push(inputs.len());
+        inputs.into_iter().map(|Json(n)| Json(n * 2)).collect()
+    }
+
+    fn post_json(path: &str, body: &str) -> Request {
+        testing::request(Method::POST, path, Some(body))
+    }
+
+    /// Sends every request at once, and returns the statuses and bodies in
+    /// order.
+    async fn send_all(app: &axum::Router, requests: Vec<Request>) -> Vec<(StatusCode, Value)> {
+        testing::send_all(app, requests)
+            .await
+            .into_iter()
+            .map(|reply| (reply.status, reply.body))
+            .collect()
+    }
+
+    fn app(sizes: &Sizes) -> axum::Router {
+        Router::new()
+            .route("/double", batch(double).schedule(Fixed::new(MS * 10)))
+            .with_state(Arc::clone(sizes))
+            .into()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_requests_share_a_batch() {
+        let sizes = Sizes::default();
+        let app = app(&sizes);
+
+        let requests = (1..=3)
+            .map(|n| post_json("/double", &n.to_string()))
+            .collect();
+        let responses = send_all(&app, requests).await;
+
+        assert_eq!(
+            responses,
+            [
+                (StatusCode::OK, Value::from(2)),
+                (StatusCode::OK, Value::from(4)),
+                (StatusCode::OK, Value::from(6)),
+            ],
+        );
+        assert_eq!(*sizes.lock().unwrap(), [3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_requests_never_join_a_batch() {
+        let sizes = Sizes::default();
+        let app = app(&sizes);
+
+        let responses = send_all(
+            &app,
+            vec![post_json("/double", "\"seven\""), post_json("/double", "7")],
+        )
+        .await;
+
+        assert_eq!(responses[0].0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(responses[1], (StatusCode::OK, Value::from(14)));
+        assert_eq!(*sizes.lock().unwrap(), [1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn per_item_errors_answer_their_own_request() {
+        async fn halve(Batch(inputs): Batch<Json<u32>>) -> Batch<Result<Json<u32>>> {
+            inputs
+                .into_iter()
+                .map(|Json(n)| {
+                    if n % 2 == 0 {
+                        Ok(Json(n / 2))
+                    } else {
+                        Err(Error::invalid_input("odd"))
+                    }
+                })
+                .collect()
+        }
+        let app: axum::Router = Router::new()
+            .route("/halve", batch(halve).schedule(Fixed::new(MS * 10)))
+            .into();
+
+        let responses = send_all(
+            &app,
+            vec![post_json("/halve", "4"), post_json("/halve", "3")],
+        )
+        .await;
+
+        assert_eq!(responses[0], (StatusCode::OK, Value::from(2)));
+        assert_eq!(responses[1].0, StatusCode::BAD_REQUEST);
+        assert_eq!(responses[1].1["message"], "odd");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_error_answers_every_request() {
+        async fn broken(_: Batch<Json<u32>>) -> Result<Batch<Json<u32>>> {
+            Err(Error::unavailable("model unloaded"))
+        }
+        let app: axum::Router = Router::new()
+            .route("/broken", batch(broken).schedule(Fixed::new(MS * 10)))
+            .into();
+
+        let responses = send_all(
+            &app,
+            vec![post_json("/broken", "1"), post_json("/broken", "2")],
+        )
+        .await;
+
+        for (status, body) in responses {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["kind"], "unavailable");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocking_batch_functions_run_on_their_own_thread() {
+        fn double_blocking(
+            State(sizes): State<Sizes>,
+            Batch(inputs): Batch<Json<u32>>,
+        ) -> Batch<Json<u32>> {
+            assert_eq!(std::thread::current().name(), Some("twite-blocking"));
+            sizes.lock().unwrap().push(inputs.len());
+            inputs.into_iter().map(|Json(n)| Json(n * 2)).collect()
+        }
+        let sizes = Sizes::default();
+        let app: axum::Router = Router::new()
+            .route(
+                "/double",
+                batch_blocking(double_blocking).schedule(Fixed::new(MS * 10)),
+            )
+            .with_state(Arc::clone(&sizes))
+            .into();
+
+        let responses = send_all(
+            &app,
+            vec![post_json("/double", "1"), post_json("/double", "2")],
+        )
+        .await;
+
+        assert_eq!(
+            responses,
+            [
+                (StatusCode::OK, Value::from(2)),
+                (StatusCode::OK, Value::from(4))
+            ]
+        );
+        assert_eq!(*sizes.lock().unwrap(), [2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_app_has_its_own_batcher_and_state() {
+        let (first, second) = (Sizes::default(), Sizes::default());
+        let (first_app, second_app) = (app(&first), app(&second));
+
+        send_all(&first_app, vec![post_json("/double", "1")]).await;
+        send_all(
+            &second_app,
+            vec![post_json("/double", "1"), post_json("/double", "2")],
+        )
+        .await;
+
+        assert_eq!(*first.lock().unwrap(), [1]);
+        assert_eq!(*second.lock().unwrap(), [2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_handler_value_shares_its_batcher_between_routes() {
+        let sizes = Sizes::default();
+        let handler = batch(double).schedule(Fixed::new(MS * 10));
+        let app: axum::Router = Router::new()
+            .route("/a", handler.clone())
+            .route("/b", handler)
+            .with_state(Arc::clone(&sizes))
+            .into();
+
+        send_all(&app, vec![post_json("/a", "1"), post_json("/b", "2")]).await;
+
+        assert_eq!(*sizes.lock().unwrap(), [2]);
+    }
+
+    /// Sends `count` requests at once to the batch endpoint `endpoint` at `/b`,
+    /// served with `config`, and returns the batch sizes.
+    async fn batch_sizes<H, T>(endpoint: H, config: &str, count: u32) -> Vec<usize>
+    where
+        H: axum::handler::Handler<T, Sizes>,
+        T: crate::routing::Endpoint + 'static,
+    {
+        let sizes = Sizes::default();
+        let app = Server::new(
+            Router::new()
+                .route("/b", endpoint)
+                .with_state(Arc::clone(&sizes)),
+        )
+        .config(Config::from_toml(config).unwrap())
+        .into_router();
+
+        let requests = (0..count)
+            .map(|n| request(Method::POST, "/b", Some(&n.to_string())))
+            .collect();
+        let replies = testing::send_all(&app, requests).await;
+        assert!(replies.iter().all(|reply| reply.status.is_success()));
+        sizes.lock().unwrap().clone()
+    }
+
+    async fn record(
+        axum::extract::State(sizes): axum::extract::State<Sizes>,
+        Batch(inputs): Batch<Json<u32>>,
+    ) -> Batch<Json<u32>> {
+        sizes.lock().unwrap().push(inputs.len());
+        inputs.into_iter().collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn configured_sizes_override_the_code() {
+        let sizes = batch_sizes(
+            batch(record).schedule(Fixed::new(MS * 10)),
+            "[batch.routes.\"/b\"]\nmax_batch_size = 2",
+            3,
+        )
+        .await;
+
+        assert_eq!(sizes, [2, 1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_configured_schedule_replaces_the_code_one() {
+        // The code's default warm-up would run batches of 1 and 2; a fixed
+        // schedule without warm-up takes all three in one.
+        let sizes = batch_sizes(batch(record), "[batch]\nmax_wait = \"5ms\"\nwarm_up = 0", 3).await;
+
+        assert_eq!(sizes, [3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_configured_warm_up_alone_keeps_the_code_schedule() {
+        // Still `Fixed`, so the three requests share one batch.
+        let sizes = batch_sizes(
+            batch(record).schedule(Fixed::new(MS * 10)),
+            "[batch]\nwarm_up = 5",
+            3,
+        )
+        .await;
+
+        assert_eq!(sizes, [3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_custom_schedule_keeps_its_own_but_takes_configured_sizes() {
+        /// Runs only full batches.
+        #[derive(Clone)]
+        struct FullOnly;
+
+        impl Schedule for FullOnly {
+            fn decide(&mut self, queue: &QueueView, _: Instant) -> Decision {
+                if queue.len >= queue.max_batch_size {
+                    Decision::Run(queue.max_batch_size)
+                } else {
+                    Decision::Wait
+                }
+            }
+        }
+
+        let sizes = batch_sizes(
+            batch(record).schedule(FullOnly),
+            "[batch]\nmax_wait = \"5ms\"\nmax_batch_size = 2",
+            4,
+        )
+        .await;
+
+        assert_eq!(sizes, [2, 2]);
+    }
+}
