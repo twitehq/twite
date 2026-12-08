@@ -1,0 +1,142 @@
+//! [`MemoryStore`]: tasks in memory.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
+
+use jiff::Timestamp;
+use uuid::Uuid;
+
+use super::{Inserted, StoreFuture, TaskRecord, TaskStore, TaskUpdate};
+use crate::task::TaskStatus;
+
+/// Keeps tasks in memory: the default store of [`Tasks`](crate::task::Tasks).
+///
+/// Tasks are lost when the process stops.
+#[derive(Debug, Default)]
+pub struct MemoryStore {
+    records: Mutex<Records>,
+}
+
+#[derive(Debug, Default)]
+struct Records {
+    tasks: HashMap<Uuid, TaskRecord>,
+    /// The task holding each idempotency key, by route and key.
+    keys: HashMap<(String, String), Uuid>,
+}
+
+impl Records {
+    fn remove(&mut self, id: Uuid) -> Option<TaskRecord> {
+        let record = self.tasks.remove(&id)?;
+        if let Some(idempotency) = &record.idempotency {
+            self.keys
+                .remove(&(record.route.clone(), idempotency.key.clone()));
+        }
+        Some(record)
+    }
+}
+
+impl MemoryStore {
+    /// An empty store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Records> {
+        // Every change is made whole under the lock, so a poisoned lock
+        // still holds consistent records.
+        self.records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl TaskStore for MemoryStore {
+    fn insert(&self, record: TaskRecord) -> StoreFuture<'_, Inserted> {
+        let mut records = self.lock();
+        if let Some(idempotency) = &record.idempotency {
+            let key = (record.route.clone(), idempotency.key.clone());
+            if let Some(existing) = records.keys.get(&key).and_then(|id| records.tasks.get(id)) {
+                return ready(Inserted::Existing(Box::new(existing.without_bodies())));
+            }
+            records.keys.insert(key, record.id);
+        }
+        records.tasks.insert(record.id, record);
+        ready(Inserted::New)
+    }
+
+    fn get(&self, id: Uuid, bodies: bool) -> StoreFuture<'_, Option<TaskRecord>> {
+        let records = self.lock();
+        let record = records.tasks.get(&id).map(|record| {
+            if bodies {
+                record.clone()
+            } else {
+                record.without_bodies()
+            }
+        });
+        ready(record)
+    }
+
+    fn update(
+        &self,
+        id: Uuid,
+        from: &'static [TaskStatus],
+        update: TaskUpdate,
+    ) -> StoreFuture<'_, Option<(TaskStatus, TaskRecord)>> {
+        let mut records = self.lock();
+        let updated = records
+            .tasks
+            .get_mut(&id)
+            .filter(|record| from.contains(&record.status))
+            .map(|record| {
+                let before = record.status;
+                update.apply(record);
+                (before, record.without_bodies())
+            });
+        ready(updated)
+    }
+
+    fn remove(&self, id: Uuid) -> StoreFuture<'_, Option<TaskRecord>> {
+        let removed = self.lock().remove(id).map(|record| record.without_bodies());
+        ready(removed)
+    }
+
+    fn unfinished(&self) -> StoreFuture<'_, Vec<TaskRecord>> {
+        let unfinished = self
+            .lock()
+            .tasks
+            .values()
+            .filter(|record| !record.status.is_finished())
+            .cloned()
+            .collect();
+        ready(unfinished)
+    }
+
+    fn remove_finished_before(&self, cutoff: Timestamp) -> StoreFuture<'_, ()> {
+        let mut records = self.lock();
+        let expired: Vec<Uuid> = records
+            .tasks
+            .values()
+            .filter(|record| record.finished_at.is_some_and(|finished| finished < cutoff))
+            .map(|record| record.id)
+            .collect();
+        for id in expired {
+            records.remove(id);
+        }
+        ready(())
+    }
+}
+
+fn ready<'a, T: Send + 'a>(value: T) -> StoreFuture<'a, T> {
+    Box::pin(std::future::ready(Ok(value)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MemoryStore;
+
+    #[tokio::test]
+    async fn passes_the_store_conformance_tests() {
+        super::super::conformance::run(&MemoryStore::new()).await;
+    }
+}

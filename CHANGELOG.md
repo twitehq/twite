@@ -13,21 +13,44 @@ and this project adheres to
 - Workspace scaffolding: the `twite`, `twite-core`, `twite-config`,
   `twite-runtime`, `twite-macros` and `twite-cli` crates, CI, security and
   release workflows, and the book.
+- `twite-macros`: `#[derive(FromMultipart)]`, re-exported by
+  `twite-runtime` with the `macros` feature, with serde-style attributes:
+  `rename`, `limit = "50 MiB"`, `content_type = "image/*"` and `default` on
+  fields, `rename_all`, `deny_unknown_fields` and `crate` on the struct.
+  `twite` turns on `multipart` and `macros` by default.
 - `twite-core`: the `Error` type (kind, code and message, serializable), its
   `ErrorKind` and a `Result` alias. With the `axum` feature, `Error` implements
   `IntoResponse` and converts from axum's extractor rejections.
-- `twite-config`: `Config`, a service's settings (server, tasks, and batch
-  endpoints by default and by route), loaded by `Config::load` from
-  `twite.toml` or the file named by `TWITE_CONFIG`, then `TWITE_`
-  environment variables for its sections (`TWITE_SERVER__TIMEOUT=30s`);
-  other `TWITE_` variables are left to the application. Durations read as
-  `"60s"` or `"1h 30m"`; limits are non-zero; unknown keys and invalid
-  combinations are errors.
+  `check::Check`, what health probes watch, with its `check::CheckStatus`:
+  starting, up or failed; `check::from_fn` makes one from a closure.
+- `twite-sqlite`: `SqliteStore`, a task store in a SQLite database, so tasks
+  survive restarts, opened at a path or with `SqliteStore::from_config` from
+  the `[sqlite]` section. `twite` re-exports it as `twite::sqlite` with the
+  `sqlite` feature.
+- `twite-config`: `Config`, a service's settings as a document of sections,
+  loaded with figment by `Config::load` from `twite.toml` or the file named
+  by `TWITE_CONFIG`, then `TWITE_` environment variables
+  (`TWITE_SERVER__TIMEOUT=30s`). Each component reads its own section into
+  its own type with `Config::section`, and so can the application; errors
+  name the setting and where it came from. `duration` and `size` serde
+  helpers read `"60s"` or `"1h 30m"`, and `"100 MiB"`.
+- `twite`: the facade. Each item has one import path: `Router`, `serve`,
+  `Error` and the modules at the root, and one `health` module for the
+  probes and the checks they watch.
 - `twite-runtime`:
-  - `routing::Router`: a service's endpoints. `route(path, handler)` makes
+  - `config`: the sections the runtime reads, `ServerConfig`, `RouteConfig`,
+    `BatchConfig` and `TasksConfig`, with unknown keys and conflicting
+    schedules as errors;
+  - `Router`: a service's endpoints. `route(path, handler)` makes
     `handler` answer `POST` on `path`; anything else axum can do goes in an
-    `axum::Router` merged or nested in, and a twite router converts into an
-    axum one. Unknown paths and methods are answered with twite errors;
+    `axum::Router` merged or nested in. Unknown paths and methods are
+    answered with twite errors. The outermost router is the application:
+    `tasks(..)` sets its `Tasks` (in memory by default), `config(..)` its
+    `[server]` limits (a 60-second timeout and a 2 MiB body size limit by
+    default, an optional concurrency limit) and route and batch overrides;
+    merging or nesting a router with these settings panics. Converting it into an
+    `axum::Router` builds the whole application, and resumes the pending
+    tasks a durable store kept;
   - `extract`: `Json`, `Path` and `Query` whose rejection is a Twite error;
   - `handler`: the `not_found` and `method_not_allowed` fallbacks;
   - `middleware`: `handle_error` for middleware errors (timeouts, load
@@ -42,22 +65,76 @@ and this project adheres to
     `ScheduleExt::warm_up(n)` runs the first `n` batches without waiting or
     rejecting, while the model initializes and the schedule learns;
   - `task`: `task(handler)` turns any endpoint, including a batched one,
-    into a task: it answers `202 Accepted` with the task's id and runs the
-    handler in the background. `GET /tasks/{id}`, `GET /tasks/{id}/result`
-    and `DELETE /tasks/{id}` report on, return the stored response of, and
-    cancel tasks; cancelling stops the handler. `Tasks` keeps them in memory,
-    with an optional `max_running` limit and a time to live;
+    into a task: it answers `202 Accepted` with the task's id, `Location`
+    and `Retry-After`, and runs the handler in the background, for at most
+    the route's `timeout` or `Tasks::timeout`. Under the endpoint's path,
+    `GET .../tasks/{id}` (with `?wait=N` to long-poll),
+    `GET .../tasks/{id}/result`, `POST .../tasks/{id}/cancel`,
+    `POST .../tasks/{id}/retry` and `DELETE .../tasks/{id}` report on,
+    return the stored response of, cancel, retry and remove its tasks.
+    They share the endpoint's middleware and nesting, and answer only for
+    tasks submitted at the same path, path parameters included. `Prefer: wait=N` answers with the result if
+    the task finishes in time, and `Idempotency-Key` submits a task once.
+    A task keeps its request without sensitive headers; a retry, or a
+    pending task resumed after a restart, goes through the router and its
+    middleware again. `Tasks` runs them, with `max_running`, a time to
+    live, a result size limit and a wait limit, and keeps them in a
+    `TaskStore`: `MemoryStore` by default, or `twite-sqlite`'s
+    `SqliteStore`, which survives restarts. The store conformance tests are
+    public with the `test-util` feature;
   - `telemetry`: request ids (`x-request-id`), a `request` tracing span per
     request with its method, route, request id, status and latency, and
     metrics recorded through the `metrics` facade: HTTP request duration
     and active requests (OpenTelemetry names), batch size, queue wait,
     duration and rejections, and task counts and durations;
-  - `server::Server`, which adds a request timeout, an optional global
-    concurrency limit, `/livez` and `/readyz`, the task routes, request ids,
-    spans and metrics, panic handling and graceful shutdown, which marks
-    unfinished tasks as interrupted. With the `prometheus` feature (on by
-    default in `twite`), `Server::prometheus` serves the metrics at
-    `/metrics`. `Server::config` applies a `Config`, whose batch settings
-    override the ones in code, and `Server::run` listens on its address.
+  - `extract::{Model, ModelHandle}`: models live in the application's
+    state as `ModelHandle<M>` and reach handlers, and batch functions,
+    through the `Model<M>` extractor; asking for a model the state does not hold does not compile.
+    `ModelHandle::load` and `ModelHandle::load_blocking` load a model in the
+    background; until it loads, requests get `model_loading`, and if it
+    fails, `model_failed`, with the cause logged once. A handle is a
+    `Check`: up once loaded, failed if it failed to load;
+  - `response`: `Sse` (Server-Sent Events, with `response::sse::{Event,
+    End}`) and `Ndjson` (newline-delimited JSON) responses from a stream of results. An error before the first
+    item is an ordinary error response; an error after it ends the stream
+    with an error message (`event: error`, or an `{"error": …}` line). SSE
+    streams end with a configurable `End` marker (`event: done` by default)
+    and send keep-alive comments; `Sse::events` takes `Event`s with names
+    and ids. HTTP metrics now measure requests until their body is sent;
+  - `extract::multipart` (the `multipart` feature): `Multipart<T>` reads a
+    `multipart/form-data` request into a `FromMultipart` type, field by
+    field with `FromField` (text, numbers, `Bytes`, `Json<T>`, and files as
+    `File`, in memory, or `TempFile`, streamed to a temporary file deleted
+    on drop); `Option` fields may be missing and `Vec` fields collect
+    repeated parts. Field errors name the field (`missing_field`,
+    `invalid_field`, `duplicate_field`, `unknown_field`), parts over their
+    limit are 413 and of an unaccepted content type 415. `File` and
+    `TempFile` also take the whole request body. `Multipart<Fields>` reads
+    the parts by hand;
+  - `endpoint`: what `Router::route` takes. A handler function, or an
+    `Endpoint<K>` made by `batch(f)` or `task(e)`, with kind-specific
+    settings (`batch(f).max_batch_size(64)`) and limits of its own: a
+    timeout, a body size limit and a concurrency limit
+    (`task(f).timeout(..)`; `EndpointExt` for handler functions,
+    `transcribe.timeout(..)`). An endpoint enforces its limits itself, also
+    in a router converted into an `axum::Router`; the application fills in
+    its defaults, and the configuration's `[routes."/path"]` take
+    precedence;
+    configured paths with no endpoint are rejected at startup. `KIB`,
+    `MIB` and `GIB` for sizes;
+  - `health::Probes`: the liveness and readiness probes, `/livez` and
+    `/readyz` (paths configurable), served by `routes()` to merge into a
+    router. `readiness(check)` adds a check readiness waits for, failing
+    while it is starting or failed; `liveness(check)` one liveness watches,
+    failing once it failed, so the process is restarted.
+    `readiness_model::<M>()` and `liveness_model::<M>()` read the model's
+    handle from the state, and do not compile if the state holds none;
+  - `serve(listener, app)`: `axum::serve` with a graceful shutdown on
+    Ctrl+C or `SIGTERM` (`shutdown_signal`), or on a signal of its own;
+  - `telemetry::TelemetryLayer` (request ids, spans and HTTP metrics),
+    `middleware::catch_panic` and `middleware::layers`, the two together.
+    With the `prometheus` feature (on by default in `twite`),
+    `telemetry::Prometheus::install` installs a recorder and `routes()`
+    serves `/metrics`.
 
 [Unreleased]: https://github.com/twitehq/twite/commits/main

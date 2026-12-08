@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// The category of an [`Error`].
+/// The category of an [`Error`], which decides its HTTP status code.
 ///
 /// The kind decides how an error is reported, such as its HTTP status code. It
 /// is serialized in `snake_case`, e.g. `"not_found"`, which is also the default

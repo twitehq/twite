@@ -16,19 +16,24 @@
 use axum::http::{Method, Uri};
 use twite_core::{Error, ErrorKind};
 
-/// The code of errors from [`not_found`], to tell an unknown route apart from
-/// a handler's own [`NotFound`](ErrorKind::NotFound).
+/// The code of [`not_found`]'s errors, for paths that match no route.
+///
+/// It tells an unknown route apart from a handler's own
+/// [`NotFound`](ErrorKind::NotFound).
 pub const ROUTE_NOT_FOUND: &str = "route_not_found";
 
-/// A fallback for requests that match no route: a
-/// [`NotFound`](ErrorKind::NotFound) error with the code [`ROUTE_NOT_FOUND`].
+/// Answers requests that match no route.
+///
+/// The answer is a [`NotFound`](ErrorKind::NotFound) error with the code
+/// [`ROUTE_NOT_FOUND`].
 pub async fn not_found(method: Method, uri: Uri) -> Error {
     Error::not_found(format!("No route for {method} {}.", uri.path())).with_code(ROUTE_NOT_FOUND)
 }
 
-/// A fallback for requests to a route that does not accept their method: a
-/// [`MethodNotAllowed`](ErrorKind::MethodNotAllowed) error. axum still adds
-/// the `Allow` header.
+/// Answers requests with a method their route does not accept.
+///
+/// The answer is a [`MethodNotAllowed`](ErrorKind::MethodNotAllowed) error;
+/// axum still adds the `Allow` header.
 pub async fn method_not_allowed(method: Method, uri: Uri) -> Error {
     Error::new(
         ErrorKind::MethodNotAllowed,

@@ -4,6 +4,10 @@
 //! reject is answered with an [`Error`], in the same format as every other
 //! error. [`Json`] is also a response.
 //!
+//! [`Model`] reaches a model in the application's state, held as a
+//! [`ModelHandle`]; see [Models](#models). [`multipart::Multipart`] reads a
+//! form with files.
+//!
 //! ```
 //! use serde::Deserialize;
 //! use twite_runtime::extract::{Json, Path};
@@ -21,9 +25,67 @@
 //! }
 //! ```
 //!
+//!
+//! # Models
+//!
+//!
+//! A model lives in the state as a [`ModelHandle`], so a handler reaches it
+//! with [`Model`] instead of [`State`](axum::extract::State). The state can be
+//! the handle itself, or, for several models or other data, a struct deriving
+//! axum's `FromRef`:
+//!
+//! ```
+//! use axum::extract::FromRef;
+//! use twite_runtime::Router;
+//! use twite_runtime::extract::{Model, ModelHandle};
+//!
+//! struct Embedder;
+//! struct Reranker;
+//!
+//! #[derive(Clone, FromRef)]
+//! struct App {
+//!     embedder: ModelHandle<Embedder>,
+//!     reranker: ModelHandle<Reranker>,
+//! }
+//!
+//! async fn embed(embedder: Model<Embedder>) -> &'static str {
+//!     let _: &Embedder = &embedder;
+//!     "embedded"
+//! }
+//!
+//! let app: Router = Router::new().route("/embed", embed).with_state(App {
+//!     embedder: ModelHandle::new(Embedder),
+//!     reranker: ModelHandle::new(Reranker),
+//! });
+//! ```
+//!
+//! A handler asking for a model the state does not hold does not compile:
+//!
+//! ```compile_fail,E0277
+//! use twite_runtime::Router;
+//! use twite_runtime::extract::{Model, ModelHandle};
+//!
+//! struct Embedder;
+//! struct Reranker;
+//!
+//! async fn rerank(_: Model<Reranker>) {}
+//!
+//! let app: Router = Router::new()
+//!     .route("/rerank", rerank)
+//!     .with_state(ModelHandle::new(Embedder));
+//! ```
+//!
+//! A handle is a [`Check`](twite_core::check::Check): give it to
+//! [`Probes`](crate::health::Probes) for `/readyz` to wait for the model, and
+//! for `/livez` to fail if it fails to load.
+//!
+//! A model can be loaded while the server starts, with
+//! [`ModelHandle::load`] or [`ModelHandle::load_blocking`]: requests that need
+//! it answer that it is loading until then, or that it failed.
+//!
 //! [`Error`]: twite_core::Error
 
-use std::ops::{Deref, DerefMut};
+mod model;
 
 use axum::extract::{FromRequest, FromRequestParts};
 use axum::http::HeaderValue;
@@ -32,11 +94,13 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use twite_core::Error;
 
+pub use self::model::{MODEL_FAILED, MODEL_LOADING, Model, ModelHandle};
+
 /// Implements the traits every extractor wrapper shares: `Deref`, `DerefMut`
 /// and `From` the inner value.
 macro_rules! wrapper {
     ($name:ident) => {
-        impl<T> Deref for $name<T> {
+        impl<T> ::std::ops::Deref for $name<T> {
             type Target = T;
 
             fn deref(&self) -> &T {
@@ -44,7 +108,7 @@ macro_rules! wrapper {
             }
         }
 
-        impl<T> DerefMut for $name<T> {
+        impl<T> ::std::ops::DerefMut for $name<T> {
             fn deref_mut(&mut self) -> &mut T {
                 &mut self.0
             }
@@ -75,6 +139,11 @@ pub struct Json<T>(pub T);
 
 wrapper!(Json);
 
+// After `wrapper!`, which it uses.
+#[cfg(feature = "multipart")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
+pub mod multipart;
+
 impl<T: Serialize> IntoResponse for Json<T> {
     fn into_response(self) -> Response {
         match serde_json::to_vec(&self.0) {
@@ -88,15 +157,19 @@ impl<T: Serialize> IntoResponse for Json<T> {
     }
 }
 
-/// Path parameters, such as the `id` in `/users/{id}`. Parameters that do not
-/// parse are an [`InvalidInput`](twite_core::ErrorKind::InvalidInput) error.
+/// Path parameters, such as the `id` in `/users/{id}`.
+///
+/// Parameters that do not parse are an
+/// [`InvalidInput`](twite_core::ErrorKind::InvalidInput) error.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, FromRequestParts)]
 #[from_request(via(axum::extract::Path), rejection(Error))]
 pub struct Path<T>(pub T);
 
 wrapper!(Path);
 
-/// The query string, such as `?page=2`. A query that does not parse is an
+/// The query string, such as `?page=2`.
+///
+/// A query that does not parse is an
 /// [`InvalidInput`](twite_core::ErrorKind::InvalidInput) error.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, FromRequestParts)]
 #[from_request(via(axum::extract::Query), rejection(Error))]

@@ -22,6 +22,11 @@ pub(crate) struct Reply {
     pub(crate) body: Value,
 }
 
+/// A configuration with `[server]` settings, such as `timeout = "1s"`.
+pub(crate) fn server(settings: &str) -> crate::config::Config {
+    crate::config::Config::from_toml(&format!("[server]\n{settings}")).unwrap()
+}
+
 /// A request with no body, or with a JSON body.
 pub(crate) fn request(method: Method, path: &str, json: Option<&str>) -> Request {
     let builder = Request::builder().method(method).uri(path);
@@ -149,4 +154,93 @@ pub(crate) fn metric(name: &str, labels: &[(&str, &str)]) -> Option<Metric> {
             }
             _ => unreachable!("a metric keeps its kind"),
         })
+}
+
+/// A stream of the given items, for streaming responses.
+pub(crate) fn stream_of<T: Send + 'static>(
+    items: Vec<twite_core::Result<T>>,
+) -> impl futures_util::Stream<Item = twite_core::Result<T>> + Send + 'static {
+    futures_util::stream::iter(items)
+}
+
+/// A response's content type and body text.
+pub(crate) async fn read_response(response: impl axum::response::IntoResponse) -> (String, String) {
+    let response = response.into_response();
+    let content_type = response.headers()[CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (content_type, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// One part of a multipart test request.
+#[cfg(feature = "multipart")]
+pub(crate) struct Part {
+    name: &'static str,
+    file_name: Option<&'static str>,
+    content_type: Option<&'static str>,
+    data: Vec<u8>,
+}
+
+#[cfg(feature = "multipart")]
+impl Part {
+    pub(crate) fn text(name: &'static str, text: &str) -> Self {
+        Self {
+            name,
+            file_name: None,
+            content_type: None,
+            data: text.as_bytes().to_vec(),
+        }
+    }
+
+    pub(crate) fn file(
+        name: &'static str,
+        file_name: &'static str,
+        content_type: &'static str,
+        data: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self {
+            name,
+            file_name: Some(file_name),
+            content_type: Some(content_type),
+            data: data.into(),
+        }
+    }
+}
+
+/// A `multipart/form-data` request.
+#[cfg(feature = "multipart")]
+pub(crate) fn multipart(path: &str, parts: &[Part]) -> Request {
+    const BOUNDARY: &str = "twite-test-boundary";
+    let mut body = Vec::new();
+    for part in parts {
+        body.extend_from_slice(format!("--{BOUNDARY}\r\n").as_bytes());
+        let file_name = part
+            .file_name
+            .map(|file_name| format!("; filename=\"{file_name}\""))
+            .unwrap_or_default();
+        let disposition = format!(
+            "Content-Disposition: form-data; name=\"{}\"{file_name}",
+            part.name
+        );
+        body.extend_from_slice(disposition.as_bytes());
+        body.extend_from_slice(b"\r\n");
+        if let Some(content_type) = part.content_type {
+            body.extend_from_slice(format!("Content-Type: {content_type}\r\n").as_bytes());
+        }
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(&part.data);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(
+            CONTENT_TYPE,
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .body(Body::from(body))
+        .unwrap()
 }

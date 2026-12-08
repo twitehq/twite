@@ -19,7 +19,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// A [`Result`](std::result::Result) whose error defaults to [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// An error that can be sent to a client.
+/// An error sent to a client as JSON: a kind, a code and a message.
 ///
 /// Every error Twite reports is one of these, whether a handler returned it,
 /// an extractor rejected the request or the server was overloaded, so clients

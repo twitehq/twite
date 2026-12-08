@@ -22,20 +22,25 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["prometheus"]
+default = ["prometheus", "multipart", "macros"]
 
 # `Server::prometheus`, which serves metrics at `/metrics`
 prometheus = ["twite-runtime/prometheus"]
 
-# `#[twite::service]` and friends for declaring services
-macros = ["dep:twite-macros"]
+# `extract::Multipart`, `File` and `TempFile`, for uploads
+multipart = ["twite-runtime/multipart"]
+
+# `#[derive(FromMultipart)]`
+macros = ["twite-runtime/macros"]
+
+# `twite::sqlite`, a SQLite task store, so tasks survive restarts
+sqlite = ["dep:twite-sqlite"]
 
 [dependencies]
 # Internal crates
-twite-config = { workspace = true }
 twite-core = { workspace = true, features = ["axum"] }
 twite-runtime = { workspace = true, features = [] }
-twite-macros = { workspace = true, optional = true, features = [] }
+twite-sqlite = { workspace = true, optional = true }
 
 [lints]
 workspace = true

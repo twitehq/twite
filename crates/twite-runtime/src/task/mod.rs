@@ -1,184 +1,548 @@
 //! Tasks: endpoints that answer at once and run in the background.
 //!
 //! [`task`] turns any endpoint into one that accepts the request, answers
-//! `202 Accepted` with the task's id, and runs the handler in the background.
-//! Clients follow the task through routes every service has:
+//! `202 Accepted` with the task's [`TaskInfo`] and its location, and runs the
+//! handler in the background. Clients follow the task through routes under
+//! the endpoint's path, here `/summarize`:
 //!
 //! | Route | Answer |
 //! |---|---|
-//! | `GET /tasks/{id}` | The task's [`TaskInfo`]: its status and timestamps. |
-//! | `GET /tasks/{id}/result` | The handler's response, once the task has finished. |
-//! | `DELETE /tasks/{id}` | Cancels the task, stopping its handler. |
+//! | `GET /summarize/tasks/{id}` | The task's [`TaskInfo`]: its status and timestamps. With `?wait=30`, waits up to 30 seconds for the task to finish first. |
+//! | `GET /summarize/tasks/{id}/result` | The handler's response, once the task has finished. |
+//! | `POST /summarize/tasks/{id}/cancel` | Cancels the task, stopping its handler. |
+//! | `POST /summarize/tasks/{id}/retry` | Runs a failed or cancelled task again, as a new task. |
+//! | `DELETE /summarize/tasks/{id}` | Removes the task and its result, cancelling it first. |
+//!
+//! The task routes are the endpoint's: they get its middleware, such as
+//! authentication, and its nesting. They answer only for the tasks submitted
+//! at the same path: when the path has parameters, such as
+//! `/users/{user}/summarize`, a task submitted for `alice` is not found under
+//! `/users/bob/summarize/tasks/{id}`.
 //!
 //! ```
 //! use std::time::Duration;
 //!
 //! use axum::Json;
+//! use twite_runtime::Router;
 //! use twite_runtime::task::{Tasks, task};
-//! use twite_runtime::{Router, Server};
 //!
 //! async fn summarize(Json(text): Json<String>) -> Json<String> {
 //!     Json(text.split('.').next().unwrap_or_default().to_owned())
 //! }
 //!
-//! let app: Router = Router::new().route("/summarize", task(summarize));
-//!
-//! // `Server` adds the task routes; at most 4 tasks run at once.
-//! let server = Server::new(app).tasks(Tasks::new().max_running(4));
+//! // A task may run for an hour; at most 4 run at once.
+//! let app: Router = Router::new()
+//!     .route(
+//!         "/summarize",
+//!         task(summarize).timeout(Duration::from_hours(1)),
+//!     )
+//!     .tasks(Tasks::new().max_running(4));
 //! ```
+//!
+//! # Running
 //!
 //! A task finishes [`Completed`](TaskStatus::Completed) when its handler
 //! answers with a success status, and [`Failed`](TaskStatus::Failed) when it
 //! answers with an error status, which includes a request its extractors
-//! reject, or panics. Either way its response is kept, and
-//! `GET /tasks/{id}/result` answers with it as it was. Tasks still running
-//! when the server shuts down are marked failed with the code
-//! [`TASK_INTERRUPTED`].
+//! reject, panics, or runs out of time, with the code [`TASK_TIMED_OUT`]. Its
+//! time is its route's [`timeout`](crate::endpoint::Endpoint::timeout) if it
+//! sets one, and the [`Tasks::timeout`] otherwise; the application's timeout
+//! only covers accepting it. Either way its response is kept, and
+//! `GET .../tasks/{id}/result` answers with it as it was.
 //!
-//! Without [`Server`](crate::Server), add the [`Tasks`] as an extension and
-//! merge [`routes`]:
+//! A [streamed](crate::response) response is kept whole once its stream ends,
+//! up to the [`max_result_size`](Tasks::max_result_size).
 //!
-//! ```
-//! use axum::Extension;
-//! use twite_runtime::Router;
-//! use twite_runtime::task::{self, Tasks};
+//! # Waiting
 //!
-//! let app: axum::Router = Router::new()
-//!     .route("/echo", task::task(|body: String| async move { body }))
-//!     .merge(task::routes())
-//!     .layer(Extension(Tasks::new()))
-//!     .into();
-//! ```
+//! Unfinished tasks are answered with `Retry-After`, the seconds to wait
+//! before asking again. Instead of polling, a client can wait for a task with
+//! `GET .../tasks/{id}?wait=30`, or submit it with `Prefer: wait=30` (RFC
+//! 7240): if the task finishes in time, the answer is its result rather than
+//! `202 Accepted`. Both wait at most the [`max_wait`](Tasks::max_wait), and
+//! `Prefer: wait=` also within the route's timeout, which covers submitting
+//! the task.
+//!
+//! # Idempotency
+//!
+//! A request with an `Idempotency-Key` header submits a task once: the same
+//! key on the same route, with the same request, answers with the task it
+//! made, and with a different request is an
+//! [`Unprocessable`](twite_core::ErrorKind::Unprocessable) error with the code
+//! [`IDEMPOTENCY_KEY_REUSED`]. The key is kept as long as its task.
+//!
+//! # Running again
+//!
+//! A task keeps its request until it completes, without the
+//! [sensitive headers](Tasks::sensitive_headers) such as `Authorization`.
+//! A retry, or a pending task a durable [store] resumes after a
+//! restart, sends that request through the application again, with its
+//! middleware: a retry adds the sensitive headers of the retry request, so
+//! the client's current credentials apply, and a resumed task runs without
+//! them. A request a middleware rejects fails the task with that response.
+//! Tasks that were running when the process stopped fail with the code
+//! [`TASK_INTERRUPTED`] once the application is built again.
+//!
+//! The router keeps its tasks in memory unless given [`Tasks`] with
+//! [`Router::tasks`](crate::Router::tasks); converting it into the
+//! application sets them up, and picks up the tasks a durable store kept.
 
-mod store;
+mod status;
+pub mod store;
+mod tasks;
 
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
+use std::time::Duration;
 
-use axum::Json;
 use axum::body::{Body, to_bytes};
-use axum::extract::{MatchedPath, Request};
+use axum::extract::{FromRequestParts, MatchedPath, OriginalUri, Request};
 use axum::handler::Handler;
-use axum::http::header::LOCATION;
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::header::{CONTENT_TYPE, LOCATION, RETRY_AFTER};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use twite_core::{Error, ErrorKind, Result};
+use axum::routing::{MethodRouter, get, post};
+use axum::{Json, RequestExt as _};
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+use tower::ServiceExt as _;
+use twite_core::{Error, Result};
+use uuid::Uuid;
 
-pub use self::store::{
-    TASK_FINISHED, TASK_INTERRUPTED, TASK_NOT_FINISHED, TASK_NOT_FOUND, TaskInfo, TaskStatus, Tasks,
+pub use self::status::{
+    IDEMPOTENCY_KEY_REUSED, TASK_FINISHED, TASK_INTERRUPTED, TASK_NOT_FINISHED, TASK_NOT_FOUND,
+    TASK_NOT_RETRYABLE, TASK_RESULT_TOO_LARGE, TASK_TIMED_OUT, TaskInfo, TaskStatus,
 };
-use crate::extract::Path;
+use self::store::{Idempotency, StoredRequest};
+use self::tasks::Scope;
+pub use self::tasks::Tasks;
+use crate::endpoint::{self, Endpoint, EndpointRoutes, IntoEndpoint, RouteTimeout};
+use crate::extract::Query;
 
-/// Where the task routes are.
+/// Where an endpoint's task routes are, under its path.
 const TASKS: &str = "/tasks";
 
-/// Turns an endpoint into a task: requests are accepted at once and run in
-/// the background. See the [module documentation](self).
+/// The name of the task id in the task routes' paths, unlikely to clash with
+/// the endpoint's own parameters.
+const TASK_ID: &str = "task_id";
+
+/// The longest `Idempotency-Key` accepted.
+const MAX_IDEMPOTENCY_KEY: usize = 255;
+
+/// Turns an endpoint into a task, which runs in the background.
 ///
-/// `handler` is any endpoint, including a [`batch`](crate::batch::batch):
-/// `task(batch(embed))` runs batched work as tasks.
-pub fn task<H, T>(handler: H) -> Task<H, T> {
-    Task {
-        handler,
-        marker: PhantomData,
-    }
+/// Requests are accepted at once. See the [module documentation](self).
+///
+/// `endpoint` is any endpoint, including a [`batch`](crate::batch::batch):
+/// `task(batch(embed))` runs batched work as tasks. Its limits become the
+/// task's, so its timeout is how long the task may run.
+pub fn task<E>(endpoint: E) -> Endpoint<Task<E>> {
+    Endpoint::new(Task { endpoint })
 }
 
-/// An endpoint run as a task; see [`task`].
+/// The kind of a task [`Endpoint`]; see [`task`].
 #[must_use]
-pub struct Task<H, T> {
-    handler: H,
-    marker: PhantomData<fn() -> T>,
+pub struct Task<E> {
+    endpoint: E,
 }
 
-impl<H: Clone, T> Clone for Task<H, T> {
+impl<E: Clone> Clone for Task<E> {
     fn clone(&self) -> Self {
         Self {
-            handler: self.handler.clone(),
-            marker: PhantomData,
+            endpoint: self.endpoint.clone(),
         }
     }
 }
 
-impl<H, T> fmt::Debug for Task<H, T> {
+impl<E> fmt::Debug for Task<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Task").finish_non_exhaustive()
     }
 }
 
-impl<H, T, S> Handler<T, S> for Task<H, T>
+/// The [`IntoEndpoint`] marker of a task endpoint.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct TaskEndpoint<M>(PhantomData<fn() -> M>);
+
+/// A task endpoint brings its task routes, under its path.
+impl<E, M, S> IntoEndpoint<TaskEndpoint<M>, S> for Task<E>
 where
-    H: Handler<T, S>,
+    E: IntoEndpoint<M, S>,
     S: Clone + Send + Sync + 'static,
-    T: 'static,
+{
+    fn into_routes(self, path: &str) -> EndpointRoutes<S> {
+        let inner = self.endpoint.into_routes(path);
+        let mut paths = route_paths(path).to_vec();
+        let mut routes = routes(path);
+        if let Some((more, extra)) = inner.extra {
+            paths.extend(more);
+            routes = routes.merge(extra);
+        }
+        EndpointRoutes {
+            handler: post(TaskRun(inner.handler)),
+            limits: inner.limits,
+            extra: Some((paths, routes)),
+        }
+    }
+}
+
+/// A task endpoint's handler: accepts tasks, and runs them with the
+/// endpoint's own handler.
+struct TaskRun<S>(MethodRouter<S>);
+
+impl<S> Clone for TaskRun<S> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+/// The [`Handler`] marker of a [`TaskRun`].
+struct TaskRunMarker;
+
+impl<S> Handler<TaskRunMarker, S> for TaskRun<S>
+where
+    S: Clone + Send + Sync + 'static,
 {
     type Future = Pin<Box<dyn Future<Output = Response> + Send>>;
 
     fn call(self, request: Request, state: S) -> Self::Future {
         Box::pin(async move {
-            match accept(self.handler, request, state).await {
+            match accept(self.0, request, state).await {
                 Ok(response) | Err(response) => response,
             }
         })
     }
 }
 
+/// The extension of a request [`Tasks`] sends through the router itself, to
+/// run a stored task: a pending task resumed after a restart, or a retry.
+#[derive(Debug, Clone, Copy)]
+struct Resume(Uuid);
+
+/// The extension of the response to a [`Resume`] request, once a task
+/// endpoint has scheduled it.
+#[derive(Debug, Clone, Copy)]
+struct Resumed;
+
 /// Reads the request's body, so the handler can run after the response is
-/// sent, and submits the task.
-async fn accept<H, T, S>(handler: H, request: Request, state: S) -> Result<Response, Response>
+/// sent, and submits the task; or schedules a stored task [`Tasks`] sent.
+async fn accept<S>(
+    handler: MethodRouter<S>,
+    mut request: Request,
+    state: S,
+) -> Result<Response, Response>
 where
-    H: Handler<T, S>,
     S: Clone + Send + Sync + 'static,
-    T: 'static,
 {
     let tasks = request
         .extensions()
         .get::<Tasks>()
         .cloned()
-        .ok_or_else(|| store::not_set_up().into_response())?;
+        .ok_or_else(|| tasks::not_set_up().into_response())?;
+    let timeout = request
+        .extensions()
+        .get::<RouteTimeout>()
+        .map(|timeout| timeout.0)
+        .or_else(|| tasks.run_timeout());
 
-    let route = crate::telemetry::route(request.extensions().get::<MatchedPath>()).to_owned();
-    let (parts, body) = request.into_parts();
-    let limit = tasks.request_size_limit();
-    let body = to_bytes(body, limit).await.map_err(|_| {
-        Error::new(
-            ErrorKind::PayloadTooLarge,
-            format!("The request body is larger than {limit} bytes, or could not be read."),
-        )
-        .into_response()
-    })?;
+    if let Some(Resume(id)) = request.extensions_mut().remove::<Resume>() {
+        tasks.schedule(id, timeout, move || run(handler, request, state));
+        let mut response = StatusCode::ACCEPTED.into_response();
+        response.extensions_mut().insert(Resumed);
+        return Ok(response);
+    }
+
+    let route = normalize(crate::telemetry::route(
+        request.extensions().get::<MatchedPath>(),
+    ))
+    .to_owned();
+    let key = idempotency_key(request.headers()).map_err(IntoResponse::into_response)?;
+    let wait = prefer_wait(request.headers());
+    // The URI as the client sent it, outside any nesting, to send it through
+    // the whole router again.
+    let uri = request
+        .extensions()
+        .get::<OriginalUri>()
+        .map_or_else(|| request.uri().clone(), |original| original.0.clone());
+    let path = normalize(uri.path()).to_owned();
+    let scope = Scope {
+        route: &route,
+        path: &path,
+    };
+
+    // The body is read whole within the route's body size limit, as the
+    // extractors would.
+    let (parts, body) = request.with_limited_body().into_parts();
+    let body = to_bytes(body, usize::MAX)
+        .await
+        .map_err(|error| endpoint::body_error(error).into_response())?;
+    let stored = StoredRequest {
+        method: parts.method.clone(),
+        uri,
+        headers: tasks.kept_headers(&parts.headers),
+        body: body.clone(),
+    };
+    let idempotency = key.map(|key| Idempotency {
+        fingerprint: fingerprint(&stored),
+        key,
+    });
     let request = Request::from_parts(parts, Body::from(body));
 
-    let info = tasks.submit(&route, move || handler.call(request, state));
-    let location = HeaderValue::try_from(format!("{TASKS}/{}", info.id))
-        .expect("a task's location is a valid header value");
-    Ok((StatusCode::ACCEPTED, [(LOCATION, location)], Json(info)).into_response())
+    let submitted = tasks
+        .submit(scope, stored, idempotency)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    if submitted.is_new {
+        tasks.schedule(submitted.id, timeout, move || run(handler, request, state));
+    }
+
+    let mut info = submitted.info;
+    if let Some(wait) = wait {
+        info = tasks
+            .wait_in(Some(scope), &info.id, wait)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        if info.status.is_finished() {
+            return tasks
+                .result(Some(scope), &info.id)
+                .await
+                .map_err(IntoResponse::into_response);
+        }
+    }
+    Ok(accepted(&path, info))
 }
 
-/// The routes that report on, return the results of, and cancel tasks. See
-/// the [module documentation](self).
-pub fn routes<S>() -> axum::Router<S>
+/// Runs the endpoint's handler on a task's request.
+async fn run<S>(handler: MethodRouter<S>, request: Request, state: S) -> Response
 where
     S: Clone + Send + Sync + 'static,
 {
+    let Ok(response) = handler.with_state::<()>(state).oneshot(request).await;
+    response
+}
+
+/// The answer to a task submitted at `path`: `202 Accepted`, where to follow
+/// it, and when to ask.
+fn accepted(path: &str, info: TaskInfo) -> Response {
+    let location = HeaderValue::try_from(format!("{}{TASKS}/{}", base(path), info.id))
+        .expect("a task's location is a valid header value");
+    (
+        StatusCode::ACCEPTED,
+        [
+            (LOCATION, location),
+            (RETRY_AFTER, HeaderValue::from(1_u16)),
+        ],
+        Json(info),
+    )
+        .into_response()
+}
+
+/// The request's `Idempotency-Key`, without the quotes of a structured
+/// field string.
+fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>> {
+    let Some(value) = headers.get("idempotency-key") else {
+        return Ok(None);
+    };
+    let invalid = || {
+        Error::invalid_input(format!(
+            "The Idempotency-Key must be 1 to {MAX_IDEMPOTENCY_KEY} visible ASCII characters."
+        ))
+    };
+    let key = value.to_str().map_err(|_| invalid())?.trim();
+    let key = key
+        .strip_prefix('"')
+        .and_then(|key| key.strip_suffix('"'))
+        .unwrap_or(key);
+    if key.is_empty() || key.len() > MAX_IDEMPOTENCY_KEY {
+        return Err(invalid());
+    }
+    Ok(Some(key.to_owned()))
+}
+
+/// The `wait` preference of the request's `Prefer` headers, in seconds.
+fn prefer_wait(headers: &HeaderMap) -> Option<Duration> {
+    headers
+        .get_all("prefer")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .find_map(|preference| {
+            let preference = preference.split(';').next()?.trim();
+            let (name, value) = preference.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("wait")
+                .then(|| value.trim().trim_matches('"').parse().ok())
+                .flatten()
+        })
+        .map(Duration::from_secs)
+}
+
+/// A hash of what makes a request the same: its method, URI, content type
+/// and body.
+fn fingerprint(request: &StoredRequest) -> [u8; 32] {
+    let content_type = request
+        .headers
+        .get(CONTENT_TYPE)
+        .map_or(&[][..], HeaderValue::as_bytes);
+    let mut hasher = Sha256::new();
+    for part in [
+        request.method.as_str().as_bytes(),
+        request.uri.to_string().as_bytes(),
+        content_type,
+        &request.body,
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
+/// The task routes of the task endpoint at `path`, which report on, wait
+/// for, return the results of, cancel, retry and remove its tasks.
+fn routes<S>(path: &str) -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let [task, result, cancel, retry] = route_paths(path);
     axum::Router::new()
-        .route("/tasks/{id}", get(status).delete(cancel))
-        .route("/tasks/{id}/result", get(result))
+        .route(&task, get(status).delete(delete))
+        .route(&result, get(self::result))
+        .route(&cancel, post(self::cancel))
+        .route(&retry, post(self::retry))
 }
 
-async fn status(tasks: Tasks, Path(id): Path<String>) -> Result<Json<TaskInfo>> {
-    tasks.info(&id).map(Json)
+/// The paths of the task routes of the endpoint at `path`: a task's, its
+/// result's, and its cancel and retry actions'.
+fn route_paths(path: &str) -> [String; 4] {
+    let task = format!("{}{TASKS}/{{{TASK_ID}}}", base(path));
+    let result = format!("{task}/result");
+    let cancel = format!("{task}/cancel");
+    let retry = format!("{task}/retry");
+    [task, result, cancel, retry]
 }
 
-async fn result(tasks: Tasks, Path(id): Path<String>) -> Result<Response> {
-    tasks.result(&id)
+/// A path without a trailing slash, or `/` for the root.
+fn normalize(path: &str) -> &str {
+    match path.trim_end_matches('/') {
+        "" => "/",
+        trimmed => trimmed,
+    }
 }
 
-async fn cancel(tasks: Tasks, Path(id): Path<String>) -> Result<Json<TaskInfo>> {
-    tasks.cancel(&id).map(Json)
+/// A path to put sub-paths under: without a trailing slash, and empty for the
+/// root.
+fn base(path: &str) -> &str {
+    path.trim_end_matches('/')
+}
+
+/// The task a request to a task route is about, and the endpoint it is
+/// under: the route's path and the request's, without their last `DEPTH`
+/// segments, such as `tasks/{task_id}/result`.
+struct TaskPath<const DEPTH: usize> {
+    id: String,
+    route: String,
+    path: String,
+}
+
+impl<const DEPTH: usize> TaskPath<DEPTH> {
+    fn scope(&self) -> Scope<'_> {
+        Scope {
+            route: &self.route,
+            path: &self.path,
+        }
+    }
+}
+
+impl<S: Send + Sync, const DEPTH: usize> FromRequestParts<S> for TaskPath<DEPTH> {
+    type Rejection = Error;
+
+    fn from_request_parts(parts: &mut Parts, _: &S) -> impl Future<Output = Result<Self>> + Send {
+        let matched = parts
+            .extensions
+            .get::<MatchedPath>()
+            .map_or("", MatchedPath::as_str);
+        let uri = parts
+            .extensions
+            .get::<OriginalUri>()
+            .map_or(&parts.uri, |original| &original.0);
+        let (route, _) = split_last(matched, DEPTH);
+        let (path, tail) = split_last(uri.path(), DEPTH);
+        // `tail` is `tasks`, the id, then any action.
+        let id = tail.get(1).copied().unwrap_or_default();
+        std::future::ready(Ok(Self {
+            id: id.to_owned(),
+            route: normalize(route).to_owned(),
+            path: normalize(path).to_owned(),
+        }))
+    }
+}
+
+/// Splits the last `count` segments off a path: the rest, and the segments
+/// in order.
+fn split_last(path: &str, count: usize) -> (&str, Vec<&str>) {
+    let mut segments: Vec<&str> = path.rsplitn(count + 1, '/').collect();
+    let rest = if segments.len() > count {
+        segments.pop().unwrap_or_default()
+    } else {
+        ""
+    };
+    segments.reverse();
+    (rest, segments)
+}
+
+/// The query of `GET .../tasks/{task_id}`.
+#[derive(Debug, Deserialize)]
+struct StatusQuery {
+    /// How many seconds to wait for the task to finish.
+    wait: Option<u64>,
+}
+
+async fn status(
+    tasks: Tasks,
+    task: TaskPath<2>,
+    Query(query): Query<StatusQuery>,
+) -> Result<Response> {
+    let scope = Some(task.scope());
+    let info = match query.wait {
+        Some(seconds) => {
+            tasks
+                .wait_in(scope, &task.id, Duration::from_secs(seconds))
+                .await?
+        }
+        None => tasks.info_in(scope, &task.id).await?,
+    };
+    let mut response = Json(&info).into_response();
+    if !info.status.is_finished() {
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from(1_u16));
+    }
+    Ok(response)
+}
+
+async fn result(tasks: Tasks, task: TaskPath<3>) -> Result<Response> {
+    tasks.result(Some(task.scope()), &task.id).await
+}
+
+async fn cancel(tasks: Tasks, task: TaskPath<3>) -> Result<Json<TaskInfo>> {
+    tasks
+        .cancel_in(Some(task.scope()), &task.id)
+        .await
+        .map(Json)
+}
+
+async fn retry(tasks: Tasks, task: TaskPath<3>, headers: HeaderMap) -> Result<Response> {
+    let info = tasks.retry(task.scope(), &task.id, &headers).await?;
+    Ok(accepted(&task.path, info))
+}
+
+async fn delete(tasks: Tasks, task: TaskPath<2>) -> Result<StatusCode> {
+    tasks.delete_in(Some(task.scope()), &task.id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
@@ -187,46 +551,72 @@ mod tests {
     // every task waits, and long-running handlers finish at once.
 
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use axum::Json;
-    use axum::http::header::LOCATION;
-    use axum::http::{Method, StatusCode};
+    use axum::http::header::{AUTHORIZATION, LOCATION, RETRY_AFTER};
+    use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
     use serde_json::Value;
     use twite_core::Error;
 
-    use super::{TASK_FINISHED, TASK_INTERRUPTED, TASK_NOT_FINISHED, TASK_NOT_FOUND, Tasks, task};
+    use super::store::{MemoryStore, TaskRecord, TaskStore as _};
+    use super::{
+        IDEMPOTENCY_KEY_REUSED, TASK_FINISHED, TASK_INTERRUPTED, TASK_NOT_FINISHED, TASK_NOT_FOUND,
+        TASK_NOT_RETRYABLE, TASK_RESULT_TOO_LARGE, TASK_TIMED_OUT, TaskStatus, Tasks, task,
+    };
+    use crate::Router;
     use crate::batch::{Batch, Fixed, batch};
     use crate::testing::{self, Reply};
-    use crate::{Router, Server};
 
     const SLOW: Duration = Duration::from_secs(10);
 
     async fn send(app: &axum::Router, method: Method, uri: &str, body: Option<&str>) -> Reply {
-        testing::send(app, testing::request(method, uri, body)).await
+        send_with(app, method, uri, body, &[]).await
     }
 
-    /// Submits a task and returns its id.
+    async fn send_with(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: Option<&str>,
+        headers: &[(&str, &str)],
+    ) -> Reply {
+        let mut request = testing::request(method, uri, body);
+        for (name, value) in headers {
+            request.headers_mut().append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        testing::send(app, request).await
+    }
+
+    /// Submits a task and returns where it is.
     async fn submit(app: &axum::Router, path: &str, body: Option<&str>) -> String {
         let response = send(app, Method::POST, path, body).await;
         assert_eq!(response.status, StatusCode::ACCEPTED, "{:?}", response.body);
-        response.body["id"].as_str().unwrap().to_owned()
+        location(&response)
     }
 
-    async fn status(app: &axum::Router, id: &str) -> Value {
-        send(app, Method::GET, &format!("/tasks/{id}"), None)
-            .await
-            .body["status"]
-            .clone()
+    fn location(response: &Reply) -> String {
+        response.headers[LOCATION].to_str().unwrap().to_owned()
     }
 
-    async fn result(app: &axum::Router, id: &str) -> Reply {
-        send(app, Method::GET, &format!("/tasks/{id}/result"), None).await
+    async fn status(app: &axum::Router, task: &str) -> Value {
+        send(app, Method::GET, task, None).await.body["status"].clone()
+    }
+
+    async fn result(app: &axum::Router, task: &str) -> Reply {
+        send(app, Method::GET, &format!("{task}/result"), None).await
+    }
+
+    async fn post(app: &axum::Router, task: &str, action: &str) -> Reply {
+        send(app, Method::POST, &format!("{task}/{action}"), None).await
     }
 
     fn serve(router: Router, tasks: Tasks) -> axum::Router {
-        Server::new(router).tasks(tasks).into_router()
+        router.tasks(tasks).into()
     }
 
     async fn slow() -> &'static str {
@@ -234,30 +624,46 @@ mod tests {
         "done"
     }
 
+    async fn shout(text: String) -> String {
+        text.to_uppercase()
+    }
+
+    /// A handler that fails on its first call and then answers with the
+    /// request's `Authorization` header.
+    fn fails_once() -> impl Fn(HeaderMap) -> std::future::Ready<Result<String, Error>> + Clone {
+        let calls = Arc::new(AtomicUsize::new(0));
+        move |headers: HeaderMap| {
+            let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+            std::future::ready(if first {
+                Err(Error::unavailable("try again"))
+            } else {
+                Ok(headers
+                    .get(AUTHORIZATION)
+                    .map_or("none", |value| value.to_str().unwrap())
+                    .to_owned())
+            })
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_task_answers_at_once_and_keeps_its_response() {
-        let app = serve(
-            Router::new().route(
-                "/shout",
-                task(|text: String| async move { text.to_uppercase() }),
-            ),
-            Tasks::new(),
-        );
+        let app = serve(Router::new().route("/shout", task(shout)), Tasks::new());
 
         let response = send(&app, Method::POST, "/shout", Some("hello")).await;
         assert_eq!(response.status, StatusCode::ACCEPTED);
         assert_eq!(response.body["status"], "pending");
+        assert_eq!(response.headers[RETRY_AFTER], "1");
         let id = response.body["id"].as_str().unwrap();
-        assert_eq!(response.headers[LOCATION], format!("/tasks/{id}"));
+        let task = format!("/shout/tasks/{id}");
+        assert_eq!(location(&response), task);
 
         tokio::time::sleep(Duration::from_millis(1)).await;
-        let info = send(&app, Method::GET, &format!("/tasks/{id}"), None)
-            .await
-            .body;
-        assert_eq!(info["status"], "completed");
-        assert!(info["started_at"].is_string() && info["finished_at"].is_string());
+        let info = send(&app, Method::GET, &task, None).await;
+        assert_eq!(info.body["status"], "completed");
+        assert!(info.headers.get(RETRY_AFTER).is_none());
+        assert!(info.body["started_at"].is_string() && info.body["finished_at"].is_string());
 
-        let response = result(&app, id).await;
+        let response = result(&app, &task).await;
         assert_eq!(
             (response.status, response.body),
             (StatusCode::OK, Value::from("HELLO"))
@@ -330,26 +736,33 @@ mod tests {
         assert_eq!(status(&app, &second).await, "running");
     }
 
+    /// A slow handler that records whether it ran to the end.
+    fn watched() -> (
+        Arc<AtomicBool>,
+        impl Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Clone,
+    ) {
+        let finished = Arc::new(AtomicBool::new(false));
+        let handler = {
+            let finished = Arc::clone(&finished);
+            move || {
+                let finished = Arc::clone(&finished);
+                Box::pin(async move {
+                    tokio::time::sleep(SLOW).await;
+                    finished.store(true, Ordering::SeqCst);
+                }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+            }
+        };
+        (finished, handler)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn cancelling_stops_the_handler() {
-        let finished = Arc::new(AtomicBool::new(false));
-        let app = serve(
-            Router::new().route(
-                "/slow",
-                task({
-                    let finished = Arc::clone(&finished);
-                    move || async move {
-                        tokio::time::sleep(SLOW).await;
-                        finished.store(true, Ordering::SeqCst);
-                    }
-                }),
-            ),
-            Tasks::new(),
-        );
+        let (finished, handler) = watched();
+        let app = serve(Router::new().route("/slow", task(handler)), Tasks::new());
 
         let id = submit(&app, "/slow", None).await;
         tokio::time::sleep(SLOW / 2).await;
-        let response = send(&app, Method::DELETE, &format!("/tasks/{id}"), None).await;
+        let response = post(&app, &id, "cancel").await;
         assert_eq!(
             (response.status, response.body["status"].clone()),
             (StatusCode::OK, Value::from("canceled"))
@@ -358,7 +771,7 @@ mod tests {
         tokio::time::sleep(SLOW * 2).await;
         assert!(!finished.load(Ordering::SeqCst), "the handler kept running");
         assert_eq!(result(&app, &id).await.body["code"], TASK_FINISHED);
-        let again = send(&app, Method::DELETE, &format!("/tasks/{id}"), None).await;
+        let again = post(&app, &id, "cancel").await;
         assert_eq!(
             (again.status, again.body["code"].clone()),
             (StatusCode::CONFLICT, Value::from(TASK_FINISHED))
@@ -366,11 +779,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn deleting_cancels_and_removes_the_task() {
+        let (finished, handler) = watched();
+        let app = serve(Router::new().route("/slow", task(handler)), Tasks::new());
+
+        let id = submit(&app, "/slow", None).await;
+        tokio::time::sleep(SLOW / 2).await;
+        let response = send(&app, Method::DELETE, &id, None).await;
+        assert_eq!(response.status, StatusCode::NO_CONTENT);
+
+        tokio::time::sleep(SLOW * 2).await;
+        assert!(!finished.load(Ordering::SeqCst), "the handler kept running");
+        let response = send(&app, Method::GET, &id, None).await;
+        assert_eq!(response.body["code"], TASK_NOT_FOUND);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn unknown_tasks_and_unfinished_results_are_errors() {
         let app = serve(Router::new().route("/slow", task(slow)), Tasks::new());
 
         for id in ["not-a-uuid", "6f1c64e8-0b43-4a0b-9b8e-1b2c3d4e5f60"] {
-            let response = send(&app, Method::GET, &format!("/tasks/{id}"), None).await;
+            let response = send(&app, Method::GET, &format!("/slow/tasks/{id}"), None).await;
             assert_eq!(
                 (response.status, response.body["code"].clone()),
                 (StatusCode::NOT_FOUND, Value::from(TASK_NOT_FOUND))
@@ -386,21 +815,320 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn interrupting_fails_unfinished_tasks() {
-        let tasks = Tasks::new().max_running(1);
-        let app = serve(Router::new().route("/slow", task(slow)), tasks.clone());
+    async fn pending_tasks_resume_after_a_restart() {
+        let store = Arc::new(MemoryStore::new());
+        let router = || {
+            Router::new()
+                .route("/slow", task(slow))
+                .route("/shout", task(shout))
+        };
 
+        let before = Tasks::new().store(Arc::clone(&store)).max_running(1);
+        let app = serve(router(), before.clone());
         let running = submit(&app, "/slow", None).await;
-        let pending = submit(&app, "/slow", None).await;
+        let pending = submit(&app, "/shout", Some("again")).await;
         tokio::time::sleep(SLOW / 2).await;
-        tasks.interrupt();
+        before.stop();
+        drop(app);
 
-        for id in [running, pending] {
-            assert_eq!(status(&app, &id).await, "failed");
-            let response = result(&app, &id).await;
-            assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(response.body["code"], TASK_INTERRUPTED);
+        let app = serve(router(), Tasks::new().store(Arc::clone(&store)));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        assert_eq!(status(&app, &running).await, "failed");
+        assert_eq!(status(&app, &pending).await, "completed");
+        assert_eq!(result(&app, &pending).await.body, "AGAIN");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tasks_left_running_by_a_crash_fail_on_restart() {
+        let store = Arc::new(MemoryStore::new());
+        let mut record: TaskRecord = super::store::conformance::pending("/slow");
+        record.status = TaskStatus::Running;
+        let id = format!("/slow/tasks/{}", record.id);
+        store.insert(record).await.unwrap();
+
+        let tasks = Tasks::new().store(Arc::clone(&store));
+        let app = serve(Router::new().route("/slow", task(slow)), tasks);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        assert_eq!(status(&app, &id).await, "failed");
+        assert_eq!(result(&app, &id).await.body["code"], TASK_INTERRUPTED);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tasks_run_for_their_routes_timeout_or_the_tasks_one() {
+        let router = Router::new()
+            .route("/short", task(slow).timeout(SLOW / 2))
+            .route("/long", task(slow).timeout(SLOW * 2))
+            .route("/default", task(slow));
+        // The application's own timeout only covers accepting the task.
+        let app = axum::Router::from(
+            router
+                .config(&testing::server("timeout = 1"))
+                .unwrap()
+                .tasks(Tasks::new().timeout(SLOW / 4)),
+        );
+
+        let short = submit(&app, "/short", None).await;
+        let long = submit(&app, "/long", None).await;
+        let default = submit(&app, "/default", None).await;
+        tokio::time::sleep(SLOW * 2).await;
+
+        for id in [&short, &default] {
+            assert_eq!(status(&app, id).await, "failed");
+            let response = result(&app, id).await;
+            assert_eq!(response.status, StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(response.body["code"], TASK_TIMED_OUT);
         }
+        assert_eq!(status(&app, &long).await, "completed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn results_over_the_size_limit_fail_the_task() {
+        let app = serve(
+            Router::new().route("/shout", task(shout)),
+            Tasks::new().max_result_size(4),
+        );
+
+        let fits = submit(&app, "/shout", Some("abcd")).await;
+        let too_large = submit(&app, "/shout", Some("abcde")).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        assert_eq!(status(&app, &fits).await, "completed");
+        assert_eq!(status(&app, &too_large).await, "failed");
+        assert_eq!(
+            result(&app, &too_large).await.body["code"],
+            TASK_RESULT_TOO_LARGE
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clients_can_wait_for_a_task_up_to_the_max_wait() {
+        let app = serve(
+            Router::new().route("/slow", task(slow)),
+            Tasks::new().max_wait(SLOW * 2),
+        );
+
+        let id = submit(&app, "/slow", None).await;
+        let short = send(&app, Method::GET, &format!("{id}?wait=1"), None).await;
+        assert_eq!(short.body["status"], "running");
+        assert_eq!(short.headers[RETRY_AFTER], "1");
+
+        let long = send(&app, Method::GET, &format!("{id}?wait=3600"), None).await;
+        assert_eq!(long.body["status"], "completed");
+
+        let app = serve(
+            Router::new().route("/slow", task(slow)),
+            Tasks::new().max_wait(SLOW / 2),
+        );
+        let id = submit(&app, "/slow", None).await;
+        let capped = send(&app, Method::GET, &format!("{id}?wait=3600"), None).await;
+        assert_eq!(capped.body["status"], "running");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prefer_wait_answers_with_the_result_when_it_is_in_time() {
+        let app = serve(
+            Router::new()
+                .route("/shout", task(shout))
+                .route("/slow", task(slow)),
+            Tasks::new(),
+        );
+
+        let prefer = [("prefer", "respond-async, wait=5")];
+        let quick = send_with(&app, Method::POST, "/shout", Some("hi"), &prefer).await;
+        assert_eq!(
+            (quick.status, quick.body),
+            (StatusCode::OK, Value::from("HI"))
+        );
+
+        let late = send_with(&app, Method::POST, "/slow", None, &prefer).await;
+        assert_eq!(late.status, StatusCode::ACCEPTED);
+        assert_eq!(late.body["status"], "running");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idempotency_key_submits_a_task_once() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = {
+            let calls = Arc::clone(&calls);
+            move |text: String| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(text)
+            }
+        };
+        let app = serve(
+            Router::new()
+                .route("/echo", task(counted.clone()))
+                .route("/other", task(counted)),
+            Tasks::new(),
+        );
+        let key = [("idempotency-key", "\"order-1\"")];
+
+        let first = send_with(&app, Method::POST, "/echo", Some("a"), &key).await;
+        let again = send_with(&app, Method::POST, "/echo", Some("a"), &key).await;
+        assert_eq!(again.status, StatusCode::ACCEPTED);
+        assert_eq!(again.body["id"], first.body["id"]);
+
+        let other_route = send_with(&app, Method::POST, "/other", Some("a"), &key).await;
+        assert_ne!(other_route.body["id"], first.body["id"]);
+
+        let different = send_with(&app, Method::POST, "/echo", Some("b"), &key).await;
+        assert_eq!(
+            (different.status, different.body["code"].clone()),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Value::from(IDEMPOTENCY_KEY_REUSED)
+            )
+        );
+
+        let empty = send_with(
+            &app,
+            Method::POST,
+            "/echo",
+            Some("a"),
+            &[("idempotency-key", "")],
+        )
+        .await;
+        assert_eq!(empty.status, StatusCode::BAD_REQUEST);
+
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_runs_the_request_again_with_the_retry_requests_credentials() {
+        let app = serve(
+            Router::new().route("/flaky", task(fails_once())),
+            Tasks::new(),
+        );
+
+        let submitted = send_with(
+            &app,
+            Method::POST,
+            "/flaky",
+            None,
+            &[("authorization", "Bearer old")],
+        )
+        .await;
+        let id = submitted.body["id"].as_str().unwrap();
+        let task = location(&submitted);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(status(&app, &task).await, "failed");
+
+        let retry = send_with(
+            &app,
+            Method::POST,
+            &format!("{task}/retry"),
+            None,
+            &[("authorization", "Bearer new")],
+        )
+        .await;
+        assert_eq!(retry.status, StatusCode::ACCEPTED);
+        assert_eq!(retry.body["retry_of"], id);
+        let retried_id = retry.body["id"].as_str().unwrap();
+        assert_ne!(retried_id, id);
+        let retried = location(&retry);
+        assert_eq!(retried, format!("/flaky/tasks/{retried_id}"));
+
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(status(&app, &retried).await, "completed");
+        // The original credentials were not kept.
+        assert_eq!(result(&app, &retried).await.body, "Bearer new");
+
+        let completed = post(&app, &retried, "retry").await;
+        assert_eq!(
+            (completed.status, completed.body["code"].clone()),
+            (StatusCode::CONFLICT, Value::from(TASK_NOT_RETRYABLE))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_tasks_cannot_be_retried() {
+        let app = serve(Router::new().route("/slow", task(slow)), Tasks::new());
+
+        let id = submit(&app, "/slow", None).await;
+        let response = post(&app, &id, "retry").await;
+        assert_eq!(
+            (response.status, response.body["code"].clone()),
+            (StatusCode::CONFLICT, Value::from(TASK_NOT_FINISHED))
+        );
+    }
+
+    async fn require_authorization(
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+
+        if request.headers().contains_key(AUTHORIZATION) {
+            next.run(request).await
+        } else {
+            Error::unauthorized("who are you?").into_response()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_routes_and_retries_go_through_the_endpoints_middleware() {
+        let router = Router::new()
+            .route("/flaky", task(fails_once()))
+            .layer(axum::middleware::from_fn(require_authorization));
+        let app = serve(router, Tasks::new());
+
+        let auth = [("authorization", "Bearer token")];
+        let submitted = send_with(&app, Method::POST, "/flaky", None, &auth).await;
+        let task = location(&submitted);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        for (method, path) in [
+            (Method::GET, task.clone()),
+            (Method::GET, format!("{task}/result")),
+            (Method::POST, format!("{task}/retry")),
+            (Method::POST, format!("{task}/cancel")),
+            (Method::DELETE, task.clone()),
+        ] {
+            let denied = send(&app, method, &path, None).await;
+            assert_eq!(denied.status, StatusCode::UNAUTHORIZED, "{path}");
+        }
+
+        let failed = send_with(&app, Method::GET, &task, None, &auth).await;
+        assert_eq!(failed.body["status"], "failed");
+        let retry = send_with(&app, Method::POST, &format!("{task}/retry"), None, &auth).await;
+        assert_eq!(retry.status, StatusCode::ACCEPTED);
+        let retried = location(&retry);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let response =
+            send_with(&app, Method::GET, &format!("{retried}/result"), None, &auth).await;
+        assert_eq!(response.body, "Bearer token");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resumed_tasks_run_without_the_stored_credentials() {
+        let store = Arc::new(MemoryStore::new());
+        let router = || {
+            Router::new()
+                .route("/guarded", task(shout))
+                .layer(axum::middleware::from_fn(require_authorization))
+                .route("/slow", task(slow))
+        };
+        let auth = [("authorization", "Bearer token")];
+
+        let before = Tasks::new().store(Arc::clone(&store)).max_running(1);
+        let app = serve(router(), before.clone());
+        submit(&app, "/slow", None).await;
+        let pending = send_with(&app, Method::POST, "/guarded", Some("hi"), &auth).await;
+        let pending = location(&pending);
+        before.stop();
+        drop(app);
+
+        let app = serve(router(), Tasks::new().store(Arc::clone(&store)));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        let response =
+            send_with(&app, Method::GET, &format!("{pending}/result"), None, &auth).await;
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+        let info = send_with(&app, Method::GET, &pending, None, &auth).await;
+        assert_eq!(info.body["status"], "failed");
     }
 
     #[tokio::test(start_paused = true)]
@@ -415,19 +1143,33 @@ mod tests {
         assert_eq!(status(&app, &id).await, "completed");
 
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let response = send(&app, Method::GET, &format!("/tasks/{id}"), None).await;
+        let response = send(&app, Method::GET, &id, None).await;
         assert_eq!(response.status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test(start_paused = true)]
     async fn large_requests_are_rejected_at_once() {
-        let app = serve(
-            Router::new().route("/echo", task(|body: String| async move { body })),
-            Tasks::new().max_request_size(4),
-        );
+        let app = axum::Router::from(Router::new().route(
+            "/echo",
+            task(|body: String| async move { body }).max_body_size(4),
+        ));
 
         let response = send(&app, Method::POST, "/echo", Some("too long")).await;
         assert_eq!(response.status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nested_tasks_run_again_at_their_full_path() {
+        let api = Router::new().route("/flaky", task(fails_once()));
+        let app = serve(Router::new().nest("/api", api), Tasks::new());
+
+        let id = submit(&app, "/api/flaky", None).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(id.starts_with("/api/flaky/tasks/"), "{id}");
+        let retried = location(&post(&app, &id, "retry").await);
+        assert!(retried.starts_with("/api/flaky/tasks/"), "{retried}");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(status(&app, &retried).await, "completed");
     }
 
     #[tokio::test(start_paused = true)]
@@ -450,13 +1192,23 @@ mod tests {
         assert_eq!(result(&app, &id).await.body, Value::from(42));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn without_tasks_set_up_submitting_is_an_internal_error() {
-        let app: axum::Router = Router::new()
-            .route("/quick", task(|| async { "quick" }))
-            .into();
+    #[test]
+    fn prefer_wait_is_read_among_other_preferences() {
+        let headers = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("prefer", HeaderValue::from_str(value).unwrap());
+            headers
+        };
 
-        let response = send(&app, Method::POST, "/quick", None).await;
-        assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            super::prefer_wait(&headers("respond-async, wait=10")),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            super::prefer_wait(&headers("Wait = 3; foo")),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(super::prefer_wait(&headers("respond-async")), None);
+        assert_eq!(super::prefer_wait(&headers("wait=soon")), None);
     }
 }

@@ -21,7 +21,7 @@ batching, health checks and metrics.
 
 ## Installation
 
-This crate is not used directly. `twite` re-exports its modules, as `twite::routing`, `twite::extract` and so on:
+This crate is not used directly. `twite` re-exports it, as `twite::Router`, `twite::extract` and so on:
 
 ```toml
 [dependencies]

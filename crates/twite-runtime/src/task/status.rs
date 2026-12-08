@@ -1,0 +1,133 @@
+//! [`TaskStatus`], [`TaskInfo`], and the codes of task errors.
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+
+/// The code of errors for task ids that do not exist, or have expired.
+pub const TASK_NOT_FOUND: &str = "task_not_found";
+
+/// The code of errors for tasks that have not finished yet.
+///
+/// For asking for their result, and for retrying them.
+pub const TASK_NOT_FINISHED: &str = "task_not_finished";
+
+/// The code of errors for tasks that were cancelled or have finished.
+///
+/// For the result of a cancelled task, and for cancelling a task that has
+/// already finished.
+pub const TASK_FINISHED: &str = "task_finished";
+
+/// The code of errors for retrying a task that cannot be retried.
+///
+/// A task cannot be retried once it completed, or once its request is no longer
+/// kept.
+pub const TASK_NOT_RETRYABLE: &str = "task_not_retryable";
+
+/// The code of the error kept for tasks the server stopped.
+pub const TASK_INTERRUPTED: &str = "task_interrupted";
+
+/// The code of the error kept for tasks that ran out of time.
+pub const TASK_TIMED_OUT: &str = "task_timed_out";
+
+/// The code of the error kept for tasks with too large a response.
+pub const TASK_RESULT_TOO_LARGE: &str = "task_result_too_large";
+
+/// The code of errors for an `Idempotency-Key` used for another request.
+pub const IDEMPOTENCY_KEY_REUSED: &str = "idempotency_key_reused";
+
+/// Where a task is in its life: pending, running, or finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TaskStatus {
+    /// Accepted, waiting for a free slot.
+    Pending,
+    /// Its handler is running.
+    Running,
+    /// Its handler responded with a success status.
+    Completed,
+    /// Its handler responded with an error status, panicked, ran out of time,
+    /// or the server stopped while it ran.
+    Failed,
+    /// Cancelled before it finished.
+    Canceled,
+}
+
+impl TaskStatus {
+    /// The status's name, as it is serialized: `"pending"` for
+    /// [`Pending`](Self::Pending).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Canceled => "canceled",
+        }
+    }
+
+    /// The status named `name`, as [`as_str`](Self::as_str) names it.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::Pending,
+            Self::Running,
+            Self::Completed,
+            Self::Failed,
+            Self::Canceled,
+        ]
+        .into_iter()
+        .find(|status| status.as_str() == name)
+    }
+
+    /// Whether the task has stopped: completed, failed or cancelled.
+    #[must_use]
+    pub const fn is_finished(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Canceled)
+    }
+}
+
+/// A task's status and timestamps, as `GET /tasks/{id}` returns them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TaskInfo {
+    /// The task's id.
+    pub id: String,
+    /// Where the task is in its life.
+    pub status: TaskStatus,
+    /// When the task was submitted. Serialized in RFC 3339, as every
+    /// timestamp here.
+    pub created_at: Timestamp,
+    /// When its handler started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+    /// When it finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+    /// The task this one retries, for a task made with
+    /// `POST /tasks/{id}/retry`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TaskStatus;
+
+    #[test]
+    fn statuses_are_named_as_serialized() {
+        for status in [
+            TaskStatus::Pending,
+            TaskStatus::Running,
+            TaskStatus::Completed,
+            TaskStatus::Failed,
+            TaskStatus::Canceled,
+        ] {
+            let json = serde_json::to_string(&status).unwrap();
+            assert_eq!(json, format!("\"{}\"", status.as_str()));
+            assert_eq!(TaskStatus::from_name(status.as_str()), Some(status));
+        }
+        assert_eq!(TaskStatus::from_name("done"), None);
+    }
+}

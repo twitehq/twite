@@ -7,7 +7,7 @@ use tokio::time::Instant;
 
 use super::model::LatencyModel;
 
-/// Decides when a batch runs.
+/// Decides when a batch runs, from the state of its queue.
 ///
 /// The batcher asks the schedule what to do whenever its queue changes or a
 /// time the schedule asked for is reached. Whatever the schedule decides, the
@@ -54,7 +54,7 @@ pub trait Schedule: Send + 'static {
     }
 }
 
-/// Adapters for any [`Schedule`].
+/// Adapters for any [`Schedule`], such as a warm-up.
 pub trait ScheduleExt: Schedule {
     /// Runs the first `batches` batches as soon as requests wait, before
     /// following this schedule; see [`WarmUp`].
@@ -80,9 +80,10 @@ pub trait ScheduleExt: Schedule {
 
 impl<S: Schedule + ?Sized> ScheduleExt for S {}
 
-/// A [`Schedule`] with a warm-up: the first batches run as soon as requests
-/// wait, before the inner schedule takes over. Create it with
-/// [`ScheduleExt::warm_up`].
+/// A [`Schedule`] whose first batches run at once, while the model warms up.
+///
+/// The first batches run as soon as requests wait, before the inner schedule
+/// takes over. Create it with [`ScheduleExt::warm_up`].
 ///
 /// The first batches after starting are often slow, while a model
 /// initializes, and a schedule that learns from batches, such as
@@ -149,7 +150,7 @@ pub struct QueueView {
     pub mean_gap: Option<Duration>,
 }
 
-/// What a [`Schedule`] decides.
+/// What a [`Schedule`] decides for a queue: run a batch now, or wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Decision {
@@ -167,8 +168,7 @@ pub enum Decision {
     Wait,
 }
 
-/// Runs a batch when it is full or when its oldest request has waited
-/// `max_wait`.
+/// A schedule that runs a batch once full, or after `max_wait`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fixed {
     max_wait: Duration,
@@ -196,8 +196,10 @@ impl Schedule for Fixed {
     }
 }
 
-/// Learns how long a batch of `n` takes, and runs a batch when waiting longer
-/// would make its oldest request miss `max_latency`.
+/// A schedule that learns batch latency to keep requests within a target.
+///
+/// It learns how long a batch of `n` takes, and runs a batch when waiting
+/// longer would make its oldest request miss `max_latency`.
 ///
 /// A batch waits for more requests only while more are expected and its
 /// oldest request can still finish in time. When the oldest request cannot

@@ -80,7 +80,7 @@ mod schedule;
 mod worker;
 
 pub use self::blocking::{Blocking, blocking};
-pub use self::endpoint::{BatchFn, Batched, BlockingFn, batch, batch_blocking};
+pub use self::endpoint::{BatchEndpoint, BatchFn, Batched, BlockingFn, batch, batch_blocking};
 pub use self::handle::ResponseFuture;
 pub use self::items::Batch;
 pub use self::layer::{BatchLayer, Batcher};
@@ -90,6 +90,7 @@ pub use self::schedule::{Adaptive, Decision, Fixed, QueueView, Schedule, Schedul
 /// The code of errors for requests rejected because too many are waiting.
 pub const QUEUE_FULL: &str = "batch_queue_full";
 
-/// The code of errors for requests the schedule gives up on, such as those
-/// that cannot finish within [`Adaptive`]'s maximum latency.
+/// The code of errors for requests a schedule gives up on.
+///
+/// Such as those that cannot finish within [`Adaptive`]'s maximum latency.
 pub const LATENCY_EXCEEDED: &str = "batch_latency_exceeded";
