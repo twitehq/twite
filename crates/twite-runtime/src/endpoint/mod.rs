@@ -1,0 +1,292 @@
+//! [`Endpoint`]s: what [`Router::route`](crate::Router::route) takes.
+//!
+//! An endpoint answers `POST` requests to its path. It is a handler function
+//! taking extractors, or an [`Endpoint`] made from one:
+//!
+//! - [`batch(f)`](crate::batch::batch), which batches requests;
+//! - [`task(e)`](crate::task::task), which runs another endpoint in the
+//!   background;
+//! - any of them with limits of its own: a timeout, a body size limit and a
+//!   concurrency limit, set with [`EndpointExt`] on a handler function and with
+//!   [`Endpoint`]'s methods on the others.
+//!
+//! ```
+//! use std::time::Duration;
+//!
+//! use axum::body::Bytes;
+//! use twite_runtime::batch::{Batch, batch};
+//! use twite_runtime::prelude::*;
+//! use twite_runtime::task::task;
+//!
+//! async fn transcribe(audio: Bytes) -> String {
+//!     audio.len().to_string()
+//! }
+//!
+//! async fn lengths(Batch(texts): Batch<String>) -> Batch<String> {
+//!     texts.iter().map(|text| text.len().to_string()).collect()
+//! }
+//!
+//! let app: Router = Router::new()
+//!     .route(
+//!         "/transcribe",
+//!         transcribe
+//!             .timeout(Duration::from_mins(5))
+//!             .max_body_size(100 * MIB)
+//!             .max_concurrency(4),
+//!     )
+//!     .route("/lengths", batch(lengths).max_batch_size(64))
+//!     .route(
+//!         "/index",
+//!         task(batch(lengths)).timeout(Duration::from_hours(1)),
+//!     );
+//! ```
+//!
+//! # Limits
+//!
+//! An endpoint enforces its own limits. Where it sets none, the application's
+//! apply: a 60-second timeout and a 2 MiB body size limit, unless the
+//! configuration's `[server]` section, applied with
+//! [`Router::config`](crate::Router::config), sets others. The
+//! configuration's `[routes."/path"]` sections replace an endpoint's own, so
+//! a deployment can change them without rebuilding:
+//!
+//! ```toml
+//! [routes."/transcribe"]
+//! timeout = "10m"
+//! max_body_size = "200 MiB"
+//! ```
+
+mod limits;
+
+use std::fmt;
+use std::marker::PhantomData;
+use std::num::NonZeroUsize;
+use std::time::Duration;
+
+use axum::handler::Handler;
+use axum::routing::{MethodRouter, post};
+
+pub(crate) use self::limits::{
+    Defaults, Limits, RouteTimeout, ServerLimits, apply as limits_layer, body_error,
+    enforce_defaults, is_too_large,
+};
+pub use self::limits::{GIB, KIB, MIB};
+
+/// An endpoint with settings: a [`batch`](crate::batch::batch), a
+/// [`task`](crate::task::task), or a handler function with limits from
+/// [`EndpointExt`]. See the [module documentation](self).
+///
+/// `K` is the kind of endpoint, whose own settings, such as a batch's
+/// [`max_batch_size`](Self::max_batch_size), are methods of
+/// `Endpoint<K>` too.
+#[must_use]
+pub struct Endpoint<K> {
+    pub(crate) kind: K,
+    limits: Limits,
+}
+
+impl<K> Endpoint<K> {
+    pub(crate) const fn new(kind: K) -> Self {
+        Self {
+            kind,
+            limits: Limits::new(),
+        }
+    }
+
+    /// Changes the endpoint's kind, keeping its limits.
+    pub(crate) fn map<K2>(self, change: impl FnOnce(K) -> K2) -> Endpoint<K2> {
+        Endpoint {
+            kind: change(self.kind),
+            limits: self.limits,
+        }
+    }
+
+    /// Sets how long a request may take before it is answered with a
+    /// [`Timeout`](twite_core::ErrorKind::Timeout) error, replacing the
+    /// application's. The time counts until
+    /// the response starts, so a streamed body may take longer. For a
+    /// [task](crate::task), it is how long the task may run.
+    pub const fn timeout(mut self, timeout: Duration) -> Self {
+        self.limits.timeout = Some(timeout);
+        self
+    }
+
+    /// Sets the largest request body accepted, in bytes, replacing the
+    /// application's.
+    pub const fn max_body_size(mut self, bytes: usize) -> Self {
+        self.limits.max_body_size = Some(bytes);
+        self
+    }
+
+    /// Sets how many requests to the endpoint may be handled at once.
+    /// Requests over the limit are answered at once with an
+    /// [`Overloaded`](twite_core::ErrorKind::Overloaded) error, not queued.
+    /// The application's concurrency limit, `server.max_concurrency`, still
+    /// counts them.
+    ///
+    /// # Panics
+    ///
+    /// If `max_concurrency` is 0, which would reject every request.
+    pub const fn max_concurrency(mut self, max_concurrency: usize) -> Self {
+        let Some(max_concurrency) = NonZeroUsize::new(max_concurrency) else {
+            panic!("at least one request must be allowed at once");
+        };
+        self.limits.max_concurrency = Some(max_concurrency);
+        self
+    }
+}
+
+impl<K: Clone> Clone for Endpoint<K> {
+    fn clone(&self) -> Self {
+        Self {
+            kind: self.kind.clone(),
+            limits: self.limits,
+        }
+    }
+}
+
+impl<K> fmt::Debug for Endpoint<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Sets the limits of a handler function, making it an [`Endpoint`]:
+/// `classify.timeout(..)`. See the [module documentation](self).
+///
+/// It is implemented for every type a handler can be, but only handlers can
+/// be routed.
+pub trait EndpointExt: Sized {
+    /// See [`Endpoint::timeout`].
+    fn timeout(self, timeout: Duration) -> Endpoint<Self> {
+        Endpoint::new(self).timeout(timeout)
+    }
+
+    /// See [`Endpoint::max_body_size`].
+    fn max_body_size(self, bytes: usize) -> Endpoint<Self> {
+        Endpoint::new(self).max_body_size(bytes)
+    }
+
+    /// See [`Endpoint::max_concurrency`].
+    ///
+    /// # Panics
+    ///
+    /// If `max_concurrency` is 0.
+    fn max_concurrency(self, max_concurrency: usize) -> Endpoint<Self> {
+        Endpoint::new(self).max_concurrency(max_concurrency)
+    }
+}
+
+impl<H: Clone + Send + 'static> EndpointExt for H {}
+
+/// What [`Router::route`](crate::Router::route) takes: a handler function
+/// taking extractors, or an [`Endpoint`]. axum's method routers are handlers
+/// too but are not endpoints; route by method with an [`axum::Router`] in
+/// [`Router::merge`](crate::Router::merge).
+///
+/// `M` tells apart the kinds of endpoint it is implemented for; it is
+/// inferred.
+#[diagnostic::on_unimplemented(
+    message = "this cannot be an endpoint",
+    label = "an endpoint is a handler function or an `Endpoint`, not a method router",
+    note = "endpoints answer POST; for other methods, merge an `axum::Router` with `Router::merge`"
+)]
+pub trait IntoEndpoint<M, S>: Sized {
+    /// The endpoint's routes, for an endpoint at `path`.
+    #[doc(hidden)]
+    fn into_routes(self, path: &str) -> EndpointRoutes<S>;
+}
+
+/// What an endpoint makes of itself at a path: its handler, its limits, and
+/// the routes that come with it.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct EndpointRoutes<S> {
+    pub(crate) handler: MethodRouter<S>,
+    pub(crate) limits: Limits,
+    /// Routes that come with it, such as a task's, and their paths.
+    pub(crate) extra: Option<(Vec<String>, axum::Router<S>)>,
+}
+
+impl<S> EndpointRoutes<S> {
+    /// The routes of an endpoint that is only a handler.
+    pub(crate) fn handler(handler: MethodRouter<S>) -> Self {
+        Self {
+            handler,
+            limits: Limits::new(),
+            extra: None,
+        }
+    }
+}
+
+/// A handler function is an endpoint.
+impl<H, T, S> IntoEndpoint<T, S> for H
+where
+    H: Handler<T, S>,
+    T: HandlerMarker + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    fn into_routes(self, _: &str) -> EndpointRoutes<S> {
+        EndpointRoutes::handler(post(self))
+    }
+}
+
+/// The [`IntoEndpoint`] marker of an [`Endpoint`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct WithSettings<M>(PhantomData<fn() -> M>);
+
+impl<K, M, S> IntoEndpoint<WithSettings<M>, S> for Endpoint<K>
+where
+    K: IntoEndpoint<M, S>,
+{
+    fn into_routes(self, path: &str) -> EndpointRoutes<S> {
+        let mut routes = self.kind.into_routes(path);
+        routes.limits = self.limits.over(routes.limits);
+        routes
+    }
+}
+
+/// The marker of a handler function that can be an endpoint; see
+/// [`IntoEndpoint`].
+#[doc(hidden)]
+pub trait HandlerMarker: sealed::Sealed {}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+impl sealed::Sealed for ((),) {}
+impl HandlerMarker for ((),) {}
+
+/// Implements [`HandlerMarker`] for the markers of axum's function handlers,
+/// `(M, T1, …, Tn)` for 1 to 16 arguments.
+macro_rules! handler_markers {
+    ($($ty:ident),*) => {
+        impl<M, $($ty,)*> sealed::Sealed for (M, $($ty,)*) {}
+        impl<M, $($ty,)*> HandlerMarker for (M, $($ty,)*) {}
+    };
+}
+
+handler_markers!(T1);
+handler_markers!(T1, T2);
+handler_markers!(T1, T2, T3);
+handler_markers!(T1, T2, T3, T4);
+handler_markers!(T1, T2, T3, T4, T5);
+handler_markers!(T1, T2, T3, T4, T5, T6);
+handler_markers!(T1, T2, T3, T4, T5, T6, T7);
+handler_markers!(T1, T2, T3, T4, T5, T6, T7, T8);
+handler_markers!(T1, T2, T3, T4, T5, T6, T7, T8, T9);
+handler_markers!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10);
+handler_markers!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11);
+handler_markers!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12);
+handler_markers!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13);
+handler_markers!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14);
+handler_markers!(
+    T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15
+);
+handler_markers!(
+    T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16
+);

@@ -1,6 +1,6 @@
 //! Logs, traces and metrics.
 //!
-//! [`Server`](crate::Server) adds all of it:
+//! [`TelemetryLayer`] adds all of it to a router:
 //!
 //! - **Request ids**: every response carries an `x-request-id` header, the
 //!   client's own or a new UUID.
@@ -11,10 +11,9 @@
 //!   application picks one, such as `tracing_subscriber::fmt` or
 //!   `tracing-opentelemetry`.
 //! - **Metrics**, recorded through the [`metrics`] facade, so the application
-//!   picks the exporter; with the `prometheus` feature,
-//!   [`Server::prometheus`](crate::Server::prometheus) installs one and serves
-//!   `/metrics`. HTTP metrics follow OpenTelemetry's naming; twite's own start
-//!   with `twite.`:
+//!   picks the exporter; with the `prometheus` feature, [`Prometheus`] installs
+//!   one and serves [`METRICS`]. HTTP metrics follow OpenTelemetry's naming;
+//!   twite's own start with `twite.`:
 //!
 //! | Metric | Kind | Labels |
 //! |---|---|---|
@@ -31,23 +30,35 @@
 //! A batch is labelled with the route of its endpoint, or with
 //! [`BatchLayer::name`](crate::batch::BatchLayer::name) outside HTTP.
 
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::body::{Body, Bytes};
 use axum::extract::{MatchedPath, Request};
 use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::Response;
+use http_body::{Frame, SizeHint};
 use metrics::{
     Gauge, Unit, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
 };
 use tokio::time::Instant;
+use tower::util::BoxCloneSyncService;
+use tower::{Layer, Service, ServiceBuilder};
 use tower_http::classify::{ServerErrorsAsFailures, SharedClassifier};
-use tower_http::request_id::RequestId;
+use tower_http::request_id::{
+    MakeRequestUuid, PropagateRequestIdLayer, RequestId, SetRequestIdLayer,
+};
 use tower_http::trace::{DefaultOnBodyChunk, DefaultOnEos, MakeSpan, OnResponse};
 use tracing::{Level, Span};
 use twite_core::ErrorKind;
 
-use crate::server::{LIVEZ, METRICS, READYZ};
+use crate::health::{LIVEZ, READYZ};
+
+/// The path metrics are served at, with [`Prometheus::routes`].
+pub const METRICS: &str = "/metrics";
 
 /// How long requests take, in seconds.
 pub const HTTP_REQUEST_DURATION: &str = "http.server.request.duration";
@@ -77,8 +88,8 @@ pub const DURATION_BUCKETS: &[f64] = &[
 pub const BATCH_SIZE_BUCKETS: &[f64] = &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0];
 
 /// Gives every metric twite records its unit and description, in the
-/// installed recorder. Call it after installing one;
-/// [`Server::prometheus`](crate::Server::prometheus) does.
+/// installed recorder. Call it after installing one; [`Prometheus::install`]
+/// does.
 pub fn describe() {
     describe_histogram!(
         HTTP_REQUEST_DURATION,
@@ -107,8 +118,7 @@ pub fn describe() {
     describe_histogram!(TASK_DURATION, Unit::Seconds, "How long task handlers ran.");
 }
 
-/// The request span layer [`Server`](crate::Server) uses; see
-/// [`trace_layer`].
+/// The request span layer [`TelemetryLayer`] uses; see [`trace_layer`].
 pub type TraceLayer = tower_http::trace::TraceLayer<
     SharedClassifier<ServerErrorsAsFailures>,
     MakeRequestSpan,
@@ -195,7 +205,7 @@ pub async fn record_http_metrics(request: Request, next: Next) -> Response {
     let active = gauge!(HTTP_ACTIVE_REQUESTS, &http_labels(&method, &route));
     active.increment(1.0);
     // Decrements even if the request is dropped before it is answered.
-    let _active = Decrement(active);
+    let active = Decrement(active);
 
     let started = Instant::now();
     let response = next.run(request).await;
@@ -210,8 +220,61 @@ pub async fn record_http_metrics(request: Request, next: Next) -> Response {
     } else if response.status().is_client_error() || response.status().is_server_error() {
         labels.push(("error.type", response.status().as_u16().to_string()));
     }
-    histogram!(HTTP_REQUEST_DURATION, &labels).record(started.elapsed().as_secs_f64());
-    response
+
+    // The request ends with its body, not its headers: a streamed response
+    // is still in progress until its last message is sent.
+    let (parts, body) = response.into_parts();
+    let body = Body::new(Measured {
+        body,
+        finish: Some(Finish {
+            started,
+            labels,
+            _active: active,
+        }),
+    });
+    Response::from_parts(parts, body)
+}
+
+/// A response body that records the request's duration, and stops counting
+/// it as active, once it is fully sent or dropped.
+struct Measured {
+    body: Body,
+    finish: Option<Finish>,
+}
+
+struct Finish {
+    started: Instant,
+    labels: Vec<(&'static str, String)>,
+    _active: Decrement,
+}
+
+impl http_body::Body for Measured {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl Drop for Measured {
+    fn drop(&mut self) {
+        if let Some(finish) = self.finish.take() {
+            histogram!(HTTP_REQUEST_DURATION, &finish.labels)
+                .record(finish.started.elapsed().as_secs_f64());
+        }
+    }
 }
 
 fn http_labels(method: &Method, route: &str) -> Vec<(&'static str, String)> {
@@ -221,13 +284,14 @@ fn http_labels(method: &Method, route: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// The route pattern of a request, such as `/tasks/{id}`, or an empty string
+/// The route pattern of a request, such as `/users/{id}`, or an empty string
 /// for requests that matched no route.
 pub(crate) fn route(matched: Option<&MatchedPath>) -> &str {
     matched.map_or("", MatchedPath::as_str)
 }
 
-/// Whether a route is a probe or a scrape, logged at `TRACE`.
+/// Whether a route is a probe or a scrape at its default path: logged at
+/// `TRACE`.
 fn is_quiet(route: &str) -> bool {
     [LIVEZ, READYZ, METRICS].contains(&route)
 }
@@ -241,19 +305,128 @@ impl Drop for Decrement {
     }
 }
 
-/// Installs a Prometheus recorder with twite's histogram buckets, and
-/// describes twite's metrics in it.
-#[cfg(feature = "prometheus")]
-pub(crate) fn install_prometheus()
--> Result<metrics_exporter_prometheus::PrometheusHandle, metrics_exporter_prometheus::BuildError> {
-    use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+/// Adds request ids, request spans and HTTP metrics to a router, as the
+/// [module documentation](self) describes:
+///
+/// ```
+/// use twite_runtime::Router;
+/// use twite_runtime::telemetry::TelemetryLayer;
+///
+/// let app: Router = Router::new()
+///     .route("/hello", || async { "hello" })
+///     .layer(TelemetryLayer::new());
+/// ```
+///
+/// [`layers`](crate::middleware::layers) adds it with a panic handler.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TelemetryLayer;
 
-    let handle = PrometheusBuilder::new()
-        .set_buckets_for_metric(Matcher::Suffix("duration".to_owned()), DURATION_BUCKETS)?
-        .set_buckets_for_metric(Matcher::Full(BATCH_SIZE.to_owned()), BATCH_SIZE_BUCKETS)?
-        .install_recorder()?;
-    describe();
-    Ok(handle)
+impl TelemetryLayer {
+    /// The layer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+/// The service of a [`TelemetryLayer`].
+pub type Telemetry = BoxCloneSyncService<Request, Response, Infallible>;
+
+impl<S, B> Layer<S> for TelemetryLayer
+where
+    S: Service<Request, Response = axum::http::Response<B>, Error = Infallible>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    S::Future: Send + 'static,
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<axum::BoxError>,
+{
+    type Service = Telemetry;
+
+    fn layer(&self, inner: S) -> Telemetry {
+        // The first layer is the outermost: request ids are set first, then
+        // the span starts, then metrics.
+        let service = ServiceBuilder::new()
+            .map_response(|response: axum::http::Response<_>| response.map(Body::new))
+            .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+            .layer(PropagateRequestIdLayer::x_request_id())
+            .layer(trace_layer())
+            .layer(axum::middleware::from_fn(record_http_metrics))
+            .map_response(|response: axum::http::Response<B>| response.map(Body::new))
+            .service(inner);
+        BoxCloneSyncService::new(service)
+    }
+}
+
+/// A Prometheus recorder for the metrics twite records, with twite's
+/// histogram buckets, and the route that serves them.
+///
+/// ```no_run
+/// use twite_runtime::Router;
+/// use twite_runtime::telemetry::Prometheus;
+///
+/// let prometheus =
+///     Prometheus::install().expect("no other recorder is installed");
+/// let app: Router = Router::new()
+///     .route("/hello", || async { "hello" })
+///     .merge(prometheus.routes());
+/// ```
+#[cfg(feature = "prometheus")]
+#[cfg_attr(docsrs, doc(cfg(feature = "prometheus")))]
+#[derive(Debug, Clone)]
+pub struct Prometheus {
+    handle: metrics_exporter_prometheus::PrometheusHandle,
+}
+
+#[cfg(feature = "prometheus")]
+impl Prometheus {
+    /// Installs the recorder, and describes twite's metrics in it.
+    ///
+    /// # Errors
+    ///
+    /// If a recorder is already installed: a process has only one.
+    pub fn install() -> Result<Self, metrics_exporter_prometheus::BuildError> {
+        use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+
+        let handle = PrometheusBuilder::new()
+            .set_buckets_for_metric(Matcher::Suffix("duration".to_owned()), DURATION_BUCKETS)?
+            .set_buckets_for_metric(Matcher::Full(BATCH_SIZE.to_owned()), BATCH_SIZE_BUCKETS)?
+            .install_recorder()?;
+        describe();
+        Ok(Self { handle })
+    }
+
+    /// The route serving the metrics at [`METRICS`], in Prometheus's text
+    /// format. Each scrape also runs the recorder's upkeep, which keeps its
+    /// histograms bounded.
+    pub fn routes<S>(&self) -> crate::Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
+        let handle = self.handle.clone();
+        let route = axum::routing::get(move || {
+            handle.run_upkeep();
+            let body = handle.render();
+            async move {
+                (
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        "text/plain; version=0.0.4",
+                    )],
+                    body,
+                )
+            }
+        });
+        crate::Router::unlimited(axum::Router::new().route(METRICS, route), [METRICS])
+    }
+
+    /// The recorder's handle, to render the metrics elsewhere.
+    #[must_use]
+    pub fn handle(&self) -> &metrics_exporter_prometheus::PrometheusHandle {
+        &self.handle
+    }
 }
 
 #[cfg(test)]
@@ -269,18 +442,23 @@ mod tests {
         BATCH_DURATION, BATCH_QUEUE_DURATION, BATCH_SIZE, HTTP_ACTIVE_REQUESTS,
         HTTP_REQUEST_DURATION, TASK_ACTIVE, TASK_DURATION, TASK_FINISHED,
     };
+    use crate::Router;
     use crate::batch::{Batch, Fixed, batch};
     use crate::task::task;
     use crate::testing::{Metric, install_metrics, metric, request, send, send_all};
-    use crate::{Router, Server};
 
     fn post(path: &str) -> Request {
         request(Method::POST, path, Some("1"))
     }
 
+    /// The application, with the usual layers.
+    fn app(router: Router) -> axum::Router {
+        router.layer(crate::middleware::layers()).into()
+    }
+
     #[tokio::test]
     async fn every_response_has_a_request_id() {
-        let app = Server::new(Router::new().route("/id", || async { "ok" })).into_router();
+        let app = app(Router::new().route("/id", || async { "ok" }));
 
         let reply = send(&app, post("/id")).await;
         let generated = reply.headers["x-request-id"].to_str().unwrap();
@@ -298,12 +476,9 @@ mod tests {
     #[tokio::test]
     async fn requests_are_counted_by_route_status_and_error_kind() {
         install_metrics();
-        let app = Server::new(
-            Router::new()
-                .route("/telemetry/ok", || async { "ok" })
-                .route("/telemetry/forbidden", || async { Error::forbidden("no") }),
-        )
-        .into_router();
+        let app = app(Router::new()
+            .route("/telemetry/ok", || async { "ok" })
+            .route("/telemetry/forbidden", || async { Error::forbidden("no") }));
 
         send(&app, post("/telemetry/ok")).await;
         send(&app, post("/telemetry/forbidden")).await;
@@ -329,16 +504,47 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn streamed_requests_are_measured_until_the_body_ends() {
+        use futures_util::StreamExt as _;
+
+        async fn slow() -> twite_core::Result<crate::response::Ndjson> {
+            let items = futures_util::stream::iter([1, 2]).then(|n| async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok::<_, Error>(n)
+            });
+            crate::response::Ndjson::new(items).await
+        }
+        install_metrics();
+        let app = app(Router::new().route("/telemetry/stream", slow));
+
+        let reply = send(&app, post("/telemetry/stream")).await;
+        assert_eq!(reply.body, "1\n2\n");
+
+        // 5 s before the headers, 5 more while the body streams.
+        let route = [("http.route", "/telemetry/stream")];
+        match metric(HTTP_REQUEST_DURATION, &route) {
+            Some(Metric::Histogram(values)) => {
+                assert_eq!(values.len(), 1);
+                assert!(values[0] >= 10.0, "{values:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            metric(HTTP_ACTIVE_REQUESTS, &route),
+            Some(Metric::Gauge(0.0))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn batches_are_measured_under_their_route() {
         async fn echo(Batch(inputs): Batch<Json<u32>>) -> Batch<Json<u32>> {
             inputs.into_iter().collect()
         }
         install_metrics();
-        let app = Server::new(Router::new().route(
+        let app = app(Router::new().route(
             "/telemetry/batch",
             batch(echo).schedule(Fixed::new(Duration::from_millis(5))),
-        ))
-        .into_router();
+        ));
 
         let replies = send_all(
             &app,
@@ -363,8 +569,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn tasks_are_counted_by_route_and_status() {
         install_metrics();
-        let app = Server::new(Router::new().route("/telemetry/task", task(|| async { "done" })))
-            .into_router();
+        let app = app(Router::new().route("/telemetry/task", task(|| async { "done" })));
 
         assert_eq!(
             send(&app, post("/telemetry/task")).await.status,
@@ -395,10 +600,7 @@ mod tests {
             metrics::counter!(super::TASK_FINISHED, "route" => "/x", "status" => "completed")
                 .increment(3);
         });
-        let app = axum::Router::new().route(
-            crate::server::METRICS,
-            crate::server::metrics_endpoint(handle),
-        );
+        let app = axum::Router::from(super::Prometheus { handle }.routes());
 
         let reply = send(&app, request(Method::GET, "/metrics", None)).await;
         assert_eq!(reply.status, StatusCode::OK);
@@ -411,11 +613,8 @@ mod tests {
 
     #[cfg(feature = "prometheus")]
     #[tokio::test]
-    async fn prometheus_gives_way_to_an_installed_recorder() {
+    async fn prometheus_cannot_replace_an_installed_recorder() {
         install_metrics();
-        let app = Server::new(Router::new()).prometheus().into_router();
-
-        let reply = send(&app, request(Method::GET, "/metrics", None)).await;
-        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        assert!(super::Prometheus::install().is_err());
     }
 }

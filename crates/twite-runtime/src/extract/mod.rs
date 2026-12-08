@@ -4,6 +4,10 @@
 //! reject is answered with an [`Error`], in the same format as every other
 //! error. [`Json`] is also a response.
 //!
+//! [`Model`] reaches a model in the application's state, held as a
+//! [`ModelHandle`]; see the [`model`] module. [`Multipart`] reads a form with
+//! files; see the [`multipart`] module.
+//!
 //! ```
 //! use serde::Deserialize;
 //! use twite_runtime::extract::{Json, Path};
@@ -23,7 +27,7 @@
 //!
 //! [`Error`]: twite_core::Error
 
-use std::ops::{Deref, DerefMut};
+pub mod model;
 
 use axum::extract::{FromRequest, FromRequestParts};
 use axum::http::HeaderValue;
@@ -32,11 +36,15 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use twite_core::Error;
 
+pub use self::model::{Model, ModelHandle};
+#[cfg(feature = "multipart")]
+pub use self::multipart::Multipart;
+
 /// Implements the traits every extractor wrapper shares: `Deref`, `DerefMut`
 /// and `From` the inner value.
 macro_rules! wrapper {
     ($name:ident) => {
-        impl<T> Deref for $name<T> {
+        impl<T> ::std::ops::Deref for $name<T> {
             type Target = T;
 
             fn deref(&self) -> &T {
@@ -44,7 +52,7 @@ macro_rules! wrapper {
             }
         }
 
-        impl<T> DerefMut for $name<T> {
+        impl<T> ::std::ops::DerefMut for $name<T> {
             fn deref_mut(&mut self) -> &mut T {
                 &mut self.0
             }
@@ -74,6 +82,11 @@ macro_rules! wrapper {
 pub struct Json<T>(pub T);
 
 wrapper!(Json);
+
+// After `wrapper!`, which it uses.
+#[cfg(feature = "multipart")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
+pub mod multipart;
 
 impl<T: Serialize> IntoResponse for Json<T> {
     fn into_response(self) -> Response {

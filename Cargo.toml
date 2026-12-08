@@ -51,6 +51,9 @@ serde_json = { version = "1.0", default-features = false, features = ["std"] }
 
 # HTTP
 axum = { version = "0.8", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body = { version = "1", default-features = false }
+http-body-util = { version = "0.1", default-features = false }
 tower = { version = "0.5", default-features = false }
 tower-http = { version = "0.7", default-features = false }
 
@@ -60,12 +63,22 @@ metrics-exporter-prometheus = { version = "0.19", default-features = false }
 metrics-util = { version = "0.21", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
+# Uploads
+tempfile = { version = "3", default-features = false }
+
+# Procedural macros
+proc-macro2 = { version = "1", default-features = false, features = ["proc-macro"] }
+quote = { version = "1", default-features = false, features = ["proc-macro"] }
+syn = { version = "3", default-features = false, features = ["clone-impls", "derive", "full", "parsing", "printing", "proc-macro"] }
+
 # Configuration
 config-rs = { package = "config", version = "0.15", default-features = false, features = ["toml"] }
 
 # Tasks
 jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 uuid = { version = "1", default-features = false, features = ["std", "v4"] }
+sha2 = { version = "0.11", default-features = false }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 
 # Async runtime
 tokio = { version = "1", default-features = false }

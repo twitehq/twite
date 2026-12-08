@@ -43,7 +43,7 @@ batching, async tasks, health checks and metrics, built on axum.
 | [`twite-core`](crates/twite-core) | Core types such as `Error`, re-exported by `twite`; what model-library integrations depend on |
 | [`twite-runtime`](crates/twite-runtime) | Serving runtime (HTTP, batching, health, metrics), re-exported by `twite` as `twite::routing`, `twite::extract` and so on |
 | [`twite-config`](crates/twite-config) | Configuration from a TOML file and `TWITE_` environment variables, re-exported as `twite::config` |
-| [`twite-macros`](crates/twite-macros) | Procedural macros, re-exported by `twite` with the `macros` feature |
+| [`twite-macros`](crates/twite-macros) | Procedural macros, such as `#[derive(FromMultipart)]`, re-exported with the `macros` feature |
 | [`twite-cli`](crates/twite-cli) | The `twite` command-line tool |
 
 ## Contributing

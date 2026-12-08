@@ -17,28 +17,38 @@
 //! address = "0.0.0.0:3000"
 //! timeout = "60s"
 //! max_concurrency = 64
-//! prometheus = true
+//! max_body_size = "2 MiB"
 //!
 //! [tasks]
 //! max_running = 4
-//! max_request_size = 2097152  # bytes
 //! ttl = "24h"
+//! timeout = "2h"               # how long a task may run; a route's `timeout` wins
+//! max_result_size = "64 MiB"
+//! sqlite = "tasks.db"          # keep tasks across restarts, with the `sqlite` feature
 //!
 //! [batch]                      # every batch endpoint
 //! max_batch_size = 32
 //! max_latency = "1s"           # an `Adaptive` schedule; or `max_wait` for `Fixed`
 //!
-//! [batch.routes."/embed"]      # one endpoint, over the above
+//! [routes."/transcribe"]       # one route, over `[server]`
+//! timeout = "5m"
+//! max_body_size = "100 MiB"
+//! max_concurrency = 4
+//!
+//! [routes."/embed".batch]      # one batch endpoint, over `[batch]`
 //! max_latency = "50ms"
 //! ```
 //!
 //! Durations are written as `"60s"`, `"1h 30m"`, `"50ms"` or ISO 8601, or as a
-//! number of seconds. Unknown keys are errors, so a misspelled setting is not
-//! silently ignored.
+//! number of seconds. Sizes are written as `"100 MiB"`, `"512 KB"` or a number
+//! of bytes. Unknown keys are errors, so a misspelled setting is not silently
+//! ignored.
 //!
-//! `Server::config` in `twite` applies it. Settings in the configuration
-//! override the ones in code, so a deployment can be tuned without
-//! rebuilding; see [`BatchConfig`] for batch endpoints.
+//! In `twite`, `Router::config` applies `[server]`, `[routes]` and
+//! `[batch]`, and `Tasks::from_config` reads `[tasks]`. Settings in the
+//! configuration override the ones in code, so a deployment can be tuned
+//! without rebuilding; see [`RouteConfig`] for single routes and
+//! [`BatchConfig`] for batch endpoints.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -74,6 +84,8 @@ pub struct Config {
     pub tasks: TasksConfig,
     /// Batch endpoints.
     pub batch: BatchConfig,
+    /// Settings for single routes, by path, over `server` and `batch`.
+    pub routes: BTreeMap<String, RouteConfig>,
 }
 
 /// The `[server]` settings.
@@ -81,7 +93,8 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ServerConfig {
-    /// The address `Server::run` listens on.
+    /// The address to listen on: the application binds it, such as with
+    /// `TcpListener::bind(&config.server.address)`.
     pub address: String,
     /// How long a request may take before it is answered with a timeout
     /// error.
@@ -89,13 +102,17 @@ pub struct ServerConfig {
     pub timeout: Duration,
     /// How many requests may be handled at once, or no limit.
     pub max_concurrency: Option<NonZeroUsize>,
-    /// Whether to serve metrics at `/metrics`, with the `prometheus` feature.
-    pub prometheus: bool,
+    /// The largest request body accepted, in bytes; larger bodies are
+    /// answered with a payload-too-large error.
+    #[serde(with = "size")]
+    pub max_body_size: usize,
 }
 
 impl ServerConfig {
     /// The address listened on unless set.
     pub const DEFAULT_ADDRESS: &str = "0.0.0.0:3000";
+    /// The largest request body accepted unless set: 2 MiB.
+    pub const DEFAULT_MAX_BODY_SIZE: usize = 2 * 1024 * 1024;
     /// How long a request may take unless set.
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_mins(1);
 }
@@ -106,29 +123,54 @@ impl Default for ServerConfig {
             address: Self::DEFAULT_ADDRESS.to_owned(),
             timeout: Self::DEFAULT_TIMEOUT,
             max_concurrency: None,
-            prometheus: false,
+            max_body_size: Self::DEFAULT_MAX_BODY_SIZE,
         }
     }
 }
 
-/// The `[tasks]` settings, for the task store.
+/// The `[tasks]` settings, for task endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct TasksConfig {
     /// How many tasks may run at once, or no limit.
     pub max_running: Option<NonZeroUsize>,
-    /// The largest request body a task accepts, in bytes.
-    pub max_request_size: usize,
     /// How long finished tasks are kept.
     #[serde(with = "duration")]
     pub ttl: Duration,
+    /// How long a task may run before it fails, unless its route sets a
+    /// `timeout` of its own, or no limit.
+    #[serde(with = "optional_duration")]
+    pub timeout: Option<Duration>,
+    /// The largest response a task keeps, in bytes; a larger one fails the
+    /// task.
+    #[serde(with = "size")]
+    pub max_result_size: usize,
+    /// The longest a client may wait for a task to finish, with
+    /// `GET .../tasks/{id}?wait=` or `Prefer: wait=`.
+    #[serde(with = "duration")]
+    pub max_wait: Duration,
+    /// Request headers not kept with a task, compared without case, such as
+    /// credentials. A retry takes them from the retry request.
+    pub sensitive_headers: Vec<String>,
+    /// A SQLite database to keep tasks in, so that they survive restarts,
+    /// with the `sqlite` feature. Tasks are kept in memory unless set.
+    pub sqlite: Option<PathBuf>,
 }
 
 impl TasksConfig {
-    /// The largest request body a task accepts unless set: 2 MiB, as
-    /// axum's default body limit.
-    pub const DEFAULT_MAX_REQUEST_SIZE: usize = 2 * 1024 * 1024;
+    /// The largest response a task keeps unless set: 64 MiB.
+    pub const DEFAULT_MAX_RESULT_SIZE: usize = 64 * 1024 * 1024;
+    /// The longest wait for a task unless set: under the server's default
+    /// timeout, which also covers `Prefer: wait=`.
+    pub const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(30);
+    /// The request headers not kept with a task unless set.
+    pub const DEFAULT_SENSITIVE_HEADERS: [&str; 4] = [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+    ];
     /// How long finished tasks are kept unless set.
     pub const DEFAULT_TTL: Duration = Duration::from_hours(24);
 }
@@ -137,14 +179,18 @@ impl Default for TasksConfig {
     fn default() -> Self {
         Self {
             max_running: None,
-            max_request_size: Self::DEFAULT_MAX_REQUEST_SIZE,
             ttl: Self::DEFAULT_TTL,
+            timeout: None,
+            max_result_size: Self::DEFAULT_MAX_RESULT_SIZE,
+            max_wait: Self::DEFAULT_MAX_WAIT,
+            sensitive_headers: Self::DEFAULT_SENSITIVE_HEADERS.map(str::to_owned).to_vec(),
+            sqlite: None,
         }
     }
 }
 
-/// The `[batch]` settings: defaults for every batch endpoint, and
-/// `[batch.routes."/path"]` sections for one endpoint each.
+/// The `[batch]` settings: defaults for every batch endpoint, under the
+/// `[routes."/path".batch]` sections for one endpoint each.
 ///
 /// Settings left out keep what the code set. A schedule setting replaces the
 /// schedule set in code: `max_latency` makes it `Adaptive`, `max_wait`
@@ -168,11 +214,9 @@ pub struct BatchConfig {
     /// How many warm-up batches a schedule set by `max_latency` or
     /// `max_wait` runs. Alone, it changes nothing.
     pub warm_up: Option<usize>,
-    /// Settings for single endpoints, by route, over the ones above.
-    pub routes: BTreeMap<String, BatchSettings>,
 }
 
-/// The settings of one batch endpoint, in `[batch.routes."/path"]`; see
+/// The settings of one batch endpoint, in `[routes."/path".batch]`; see
 /// [`BatchConfig`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -202,23 +246,47 @@ impl BatchSettings {
     }
 }
 
-impl BatchConfig {
-    /// The settings for the endpoint at `route`: its section over the
-    /// defaults. A route's schedule setting replaces the defaults' one, so
-    /// `max_wait` there wins over a default `max_latency`.
+/// The `[routes."/path"]` settings of one route, keyed by its path as
+/// declared, such as `"/users/{id}"`, with nested routers' prefixes. Settings
+/// left out keep what the code set for the route, or else the `[server]` and
+/// `[batch]` ones.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct RouteConfig {
+    /// How long a request may take before it is answered with a timeout
+    /// error.
+    #[serde(with = "optional_duration")]
+    pub timeout: Option<Duration>,
+    /// How many requests to this route may be handled at once. The server's
+    /// `max_concurrency` still counts them.
+    pub max_concurrency: Option<NonZeroUsize>,
+    /// The largest request body accepted, in bytes.
+    #[serde(with = "optional_size")]
+    pub max_body_size: Option<usize>,
+    /// The route's batch settings, if it is a batch endpoint.
+    pub batch: BatchSettings,
+}
+
+impl Config {
+    /// The batch settings for the endpoint at `route`: its
+    /// `[routes."/path".batch]` section over `[batch]`. A route's schedule
+    /// setting replaces the defaults' one, so `max_wait` there wins over a
+    /// default `max_latency`.
     #[must_use]
-    pub fn for_route(&self, route: &str) -> BatchSettings {
+    pub fn batch_for(&self, route: &str) -> BatchSettings {
+        let defaults = &self.batch;
         let defaults = BatchSettings {
-            max_batch_size: self.max_batch_size,
-            max_queue: self.max_queue,
-            max_latency: self.max_latency,
-            max_wait: self.max_wait,
-            warm_up: self.warm_up,
+            max_batch_size: defaults.max_batch_size,
+            max_queue: defaults.max_queue,
+            max_latency: defaults.max_latency,
+            max_wait: defaults.max_wait,
+            warm_up: defaults.warm_up,
         };
-        let Some(own) = self.routes.get(route) else {
+        let Some(own) = self.routes.get(route).map(|route| &route.batch) else {
             return defaults;
         };
-        let own_schedule = own.max_latency.is_some() || own.max_wait.is_some();
+        let own_schedule = own.sets_schedule();
         BatchSettings {
             max_batch_size: own.max_batch_size.or(defaults.max_batch_size),
             max_queue: own.max_queue.or(defaults.max_queue),
@@ -294,12 +362,11 @@ impl Config {
 
     /// Checks the settings no single key can check alone.
     fn validate(self) -> Result<Self, ConfigError> {
-        let defaults = std::iter::once(("batch".to_owned(), self.batch.for_route("")));
+        let defaults = std::iter::once(("batch".to_owned(), self.batch_for("")));
         let routes = self
-            .batch
             .routes
             .iter()
-            .map(|(route, settings)| (format!("batch.routes.\"{route}\""), settings.clone()));
+            .map(|(route, settings)| (format!("routes.\"{route}\".batch"), settings.batch.clone()));
         for (section, settings) in defaults.chain(routes) {
             if settings.max_latency.is_some() && settings.max_wait.is_some() {
                 return Err(ConfigError {
@@ -438,6 +505,118 @@ mod optional_duration {
     }
 }
 
+/// Sizes as `"100 MiB"`, `"512 KB"` or a number of bytes.
+mod size {
+    use std::fmt;
+
+    use serde::de::{self, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    /// The units a size may be written in, and their sizes in bytes.
+    const UNITS: [(&str, u64); 7] = [
+        ("b", 1),
+        ("kb", 1000),
+        ("kib", 1 << 10),
+        ("mb", 1000 * 1000),
+        ("mib", 1 << 20),
+        ("gb", 1000 * 1000 * 1000),
+        ("gib", 1 << 30),
+    ];
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's `with` passes the field by reference"
+    )]
+    pub(super) fn serialize<S: Serializer>(
+        value: &usize,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let bytes = u64::try_from(*value).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_u64(bytes)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<usize, D::Error> {
+        deserializer.deserialize_any(SizeVisitor)
+    }
+
+    struct SizeVisitor;
+
+    impl Visitor<'_> for SizeVisitor {
+        type Value = usize;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(r#"a size such as "100 MiB", "512 KB" or a number of bytes"#)
+        }
+
+        fn visit_u64<E: de::Error>(self, bytes: u64) -> Result<usize, E> {
+            usize::try_from(bytes).map_err(|_| E::custom("the size is too large"))
+        }
+
+        fn visit_i64<E: de::Error>(self, bytes: i64) -> Result<usize, E> {
+            usize::try_from(bytes).map_err(|_| E::custom("a size cannot be negative"))
+        }
+
+        fn visit_str<E: de::Error>(self, text: &str) -> Result<usize, E> {
+            parse(text).ok_or_else(|| {
+                E::custom(format!(
+                    "invalid size {text:?}: expected a number of bytes and a unit such as \"100 MiB\""
+                ))
+            })
+        }
+    }
+
+    /// Parses a size: a whole number, optionally followed by one of the
+    /// [`UNITS`], in any case.
+    pub(super) fn parse(text: &str) -> Option<usize> {
+        let text = text.trim();
+        let split = text
+            .find(|c: char| !c.is_ascii_digit() && c != '_')
+            .unwrap_or(text.len());
+        let (number, unit) = text.split_at(split);
+        let number: u64 = number.replace('_', "").parse().ok()?;
+        let unit = unit.trim();
+        let multiplier = if unit.is_empty() {
+            1
+        } else {
+            UNITS
+                .iter()
+                .find(|(name, _)| unit.eq_ignore_ascii_case(name))?
+                .1
+        };
+        usize::try_from(number.checked_mul(multiplier)?).ok()
+    }
+}
+
+/// [`size`] for optional settings.
+mod optional_size {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[expect(
+        clippy::ref_option,
+        reason = "serde's `with` passes the field by reference"
+    )]
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<usize>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(value) => super::size::serialize(value, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<usize>, D::Error> {
+        #[derive(Deserialize)]
+        struct Wrapper(#[serde(with = "super::size")] usize);
+
+        Ok(Option::<Wrapper>::deserialize(deserializer)?.map(|Wrapper(size)| size))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
@@ -497,7 +676,7 @@ mod tests {
             ttl = "PT2H"
             [batch]
             max_latency = 2
-            [batch.routes."/embed"]
+            [routes."/embed".batch]
             max_wait = "50ms"
             "#,
         )
@@ -506,7 +685,7 @@ mod tests {
         assert_eq!(config.server.timeout, Duration::from_mins(90));
         assert_eq!(config.tasks.ttl, Duration::from_hours(2));
         assert_eq!(config.batch.max_latency, Some(Duration::from_secs(2)));
-        assert_eq!(config.batch.routes["/embed"].max_wait, Some(MS * 50));
+        assert_eq!(config.routes["/embed"].batch.max_wait, Some(MS * 50));
     }
 
     #[test]
@@ -522,7 +701,7 @@ mod tests {
         assert!(negative.contains("negative"), "{negative}");
 
         let both =
-            Config::from_toml("[batch.routes.\"/x\"]\nmax_latency = \"1s\"\nmax_wait = \"1s\"")
+            Config::from_toml("[routes.\"/x\".batch]\nmax_latency = \"1s\"\nmax_wait = \"1s\"")
                 .unwrap_err()
                 .to_string();
         assert!(both.contains("both max_latency and max_wait"), "{both}");
@@ -569,13 +748,13 @@ mod tests {
             [batch]
             max_batch_size = 16
             max_latency = "1s"
-            [batch.routes."/fixed"]
+            [routes."/fixed".batch]
             max_wait = "5ms"
             "#,
         )
         .unwrap();
 
-        let settings = config.batch.for_route("/fixed");
+        let settings = config.batch_for("/fixed");
         assert_eq!(
             (
                 settings.max_batch_size,
@@ -585,11 +764,57 @@ mod tests {
             (NonZeroUsize::new(16), None, Some(MS * 5)),
         );
         assert_eq!(
-            config.batch.for_route("/other").max_latency,
+            config.batch_for("/other").max_latency,
             Some(Duration::from_secs(1))
         );
         assert!(!BatchSettings::default().sets_schedule());
         let warm_up_only = Config::from_toml("[batch]\nwarm_up = 5").unwrap();
-        assert!(!warm_up_only.batch.for_route("/x").sets_schedule());
+        assert!(!warm_up_only.batch_for("/x").sets_schedule());
+    }
+
+    #[test]
+    fn routes_set_their_own_limits() {
+        let config = Config::from_toml(
+            r#"
+            [server]
+            max_body_size = "512 KiB"
+            [routes."/transcribe"]
+            timeout = "5m"
+            max_body_size = "100 MiB"
+            max_concurrency = 4
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.server.max_body_size, 512 * 1024);
+        let route = &config.routes["/transcribe"];
+        assert_eq!(route.timeout, Some(Duration::from_mins(5)));
+        assert_eq!(route.max_body_size, Some(100 * 1024 * 1024));
+        assert_eq!(route.max_concurrency, NonZeroUsize::new(4));
+        assert_eq!(
+            Config::from_toml("[server]\nmax_body_size = 64")
+                .unwrap()
+                .server
+                .max_body_size,
+            64
+        );
+    }
+
+    #[test]
+    fn sizes_take_units_in_any_case() {
+        use super::size::parse;
+
+        assert_eq!(parse("2 MiB"), Some(2 * 1024 * 1024));
+        assert_eq!(parse("2mb"), Some(2_000_000));
+        assert_eq!(parse("1_024"), Some(1024));
+        assert_eq!(parse("10 B"), Some(10));
+        assert_eq!(parse("1.5 MiB"), None);
+        assert_eq!(parse("MiB"), None);
+        assert_eq!(parse("2 MiBs"), None);
+
+        let invalid = Config::from_toml("[server]\nmax_body_size = \"2 megs\"")
+            .unwrap_err()
+            .to_string();
+        assert!(invalid.contains("invalid size"), "{invalid}");
     }
 }

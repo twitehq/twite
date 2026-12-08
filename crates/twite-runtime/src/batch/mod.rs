@@ -80,7 +80,7 @@ mod schedule;
 mod worker;
 
 pub use self::blocking::{Blocking, blocking};
-pub use self::endpoint::{BatchFn, Batched, BlockingFn, batch, batch_blocking};
+pub use self::endpoint::{BatchEndpoint, BatchFn, Batched, BlockingFn, batch, batch_blocking};
 pub use self::handle::ResponseFuture;
 pub use self::items::Batch;
 pub use self::layer::{BatchLayer, Batcher};

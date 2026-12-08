@@ -27,12 +27,26 @@ default = []
 # `Server::prometheus`, which serves metrics at `/metrics`
 prometheus = ["dep:metrics-exporter-prometheus"]
 
+# `extract::Multipart`, `File` and `TempFile`, for uploads
+multipart = ["axum/multipart", "dep:tempfile", "tokio/fs", "tokio/io-util"]
+
+# `#[derive(FromMultipart)]`
+macros = ["dep:twite-macros"]
+
+# `task::SqliteStore`, which keeps tasks in SQLite across restarts
+sqlite = ["dep:rusqlite"]
+
 [dependencies]
 # Internal crates
 twite-config = { workspace = true }
 twite-core = { workspace = true, features = ["axum"] }
+twite-macros = { workspace = true, optional = true }
 
-axum = { workspace = true, features = ["tokio", "http1", "http2", "json", "query", "matched-path", "macros"] }
+axum = { workspace = true, features = ["tokio", "http1", "http2", "json", "query", "matched-path", "original-uri", "macros"] }
+futures-util = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+tempfile = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["net", "signal", "macros", "rt", "sync", "time"] }
@@ -43,9 +57,12 @@ metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true, optional = true }
 jiff = { workspace = true }
 uuid = { workspace = true }
+sha2 = { workspace = true }
+rusqlite = { workspace = true, optional = true }
 
 [dev-dependencies]
 metrics-util = { workspace = true, features = ["debugging"] }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "time", "test-util", "io-util"] }
 
 [lints]

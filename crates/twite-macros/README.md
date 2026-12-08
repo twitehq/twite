@@ -13,17 +13,17 @@
 [docs-badge]: https://img.shields.io/docsrs/twite-macros?logo=Docs.rs&style=flat-square
 [docs-url]: http://docs.rs/twite-macros
 
-Procedural macros for Twite.
-
-> **Early development.** Nothing is implemented yet.
+Procedural macros for Twite: `#[derive(FromMultipart)]`, which reads a
+struct from a `multipart/form-data` request.
 
 ## Installation
 
-This crate is not used directly. Enable the `macros` feature of `twite`:
+This crate is not used directly. The `macros` feature of `twite`, on by
+default, re-exports its macros as `twite::extract::multipart::FromMultipart`:
 
 ```toml
 [dependencies]
-twite = { version = "0.1", features = ["macros"] }
+twite = { version = "0.1" }
 ```
 
 ## Contributing

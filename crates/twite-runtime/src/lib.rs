@@ -3,11 +3,15 @@
 #![doc = include_str!("../README.md")]
 
 pub mod batch;
+pub mod endpoint;
 pub mod extract;
 pub mod handler;
+pub mod health;
 pub mod middleware;
+pub mod prelude;
+pub mod response;
 pub mod routing;
-pub mod server;
+pub mod serve;
 pub mod task;
 pub mod telemetry;
 
@@ -15,4 +19,4 @@ pub mod telemetry;
 mod testing;
 
 pub use crate::routing::Router;
-pub use crate::server::Server;
+pub use crate::serve::{serve, shutdown_signal};
