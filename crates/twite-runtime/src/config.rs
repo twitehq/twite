@@ -44,6 +44,8 @@ pub use twite_config::{
     optional_size, size,
 };
 
+use crate::endpoint::MIB;
+
 /// The `[server]` section: the address and the application's limits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -53,23 +55,28 @@ pub struct ServerConfig {
     /// `TcpListener::bind(&config.server.address)`.
     pub address: String,
     /// How long a request may take before it is answered with a timeout
-    /// error.
-    #[serde(with = "twite_config::duration")]
-    pub timeout: Duration,
-    /// How many requests may be handled at once, or no limit.
+    /// error. It replaces the outermost router's
+    /// [`Limits`](crate::endpoint::Limits), or else
+    /// [`DEFAULT_TIMEOUT`](Self::DEFAULT_TIMEOUT).
+    #[serde(with = "twite_config::optional_duration")]
+    pub timeout: Option<Duration>,
+    /// How many requests may be handled at once. It replaces the outermost
+    /// router's [`Limits`](crate::endpoint::Limits), or else there is no
+    /// limit.
     pub max_concurrency: Option<NonZeroUsize>,
-    /// The largest request body accepted, in bytes; larger bodies are
-    /// answered with a payload-too-large error.
-    #[serde(with = "twite_config::size")]
-    pub max_body_size: usize,
+    /// The largest request body accepted, in bytes. It replaces the
+    /// outermost router's [`Limits`](crate::endpoint::Limits), or else
+    /// [`DEFAULT_MAX_BODY_SIZE`](Self::DEFAULT_MAX_BODY_SIZE).
+    #[serde(with = "twite_config::optional_size")]
+    pub max_body_size: Option<usize>,
 }
 
 impl ServerConfig {
     /// The address listened on unless set.
     pub const DEFAULT_ADDRESS: &str = "0.0.0.0:3000";
-    /// The largest request body accepted unless set: 2 MiB.
-    pub const DEFAULT_MAX_BODY_SIZE: usize = 2 * 1024 * 1024;
-    /// How long a request may take unless set.
+    /// The largest request body accepted unless set, in code or here: 2 MiB.
+    pub const DEFAULT_MAX_BODY_SIZE: usize = 2 * MIB;
+    /// How long a request may take unless set, in code or here: a minute.
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_mins(1);
 }
 
@@ -77,16 +84,17 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             address: Self::DEFAULT_ADDRESS.to_owned(),
-            timeout: Self::DEFAULT_TIMEOUT,
+            timeout: None,
             max_concurrency: None,
-            max_body_size: Self::DEFAULT_MAX_BODY_SIZE,
+            max_body_size: None,
         }
     }
 }
 
-/// The `[batch]` section: defaults for every batch endpoint.
+/// The settings of batch endpoints: `[batch]` and `[routes."/path".batch]`.
 ///
-/// `[routes."/path".batch]` sections replace them for one endpoint each.
+/// `[batch]` sets the defaults for every batch endpoint, and a route's
+/// `[routes."/path".batch]` section replaces them for that endpoint.
 ///
 /// Settings left out keep what the code set. A schedule setting replaces the
 /// schedule set in code: `max_latency` makes it `Adaptive`, `max_wait`
@@ -112,29 +120,7 @@ pub struct BatchConfig {
     pub warm_up: Option<usize>,
 }
 
-/// The `[routes."/path".batch]` settings of one batch endpoint.
-///
-/// See [`BatchConfig`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-#[non_exhaustive]
-pub struct BatchSettings {
-    /// The largest number of requests in one batch.
-    pub max_batch_size: Option<NonZeroUsize>,
-    /// How many requests may wait at once.
-    pub max_queue: Option<NonZeroUsize>,
-    /// An adaptive schedule with this maximum latency.
-    #[serde(with = "twite_config::optional_duration")]
-    pub max_latency: Option<Duration>,
-    /// A fixed schedule with this maximum wait.
-    #[serde(with = "twite_config::optional_duration")]
-    pub max_wait: Option<Duration>,
-    /// How many warm-up batches a schedule set by `max_latency` or
-    /// `max_wait` runs. Alone, it changes nothing.
-    pub warm_up: Option<usize>,
-}
-
-impl BatchSettings {
+impl BatchConfig {
     /// Whether these settings set a schedule: `max_latency` or `max_wait`.
     /// `warm_up` only sets the warm-up of such a schedule.
     #[must_use]
@@ -163,7 +149,7 @@ pub struct RouteConfig {
     #[serde(with = "twite_config::optional_size")]
     pub max_body_size: Option<usize>,
     /// The route's batch settings, if it is a batch endpoint.
-    pub batch: BatchSettings,
+    pub batch: BatchConfig,
 }
 
 /// The `[tasks]` settings, which
@@ -196,7 +182,7 @@ pub struct TasksConfig {
 
 impl TasksConfig {
     /// The largest response a task keeps unless set: 64 MiB.
-    pub const DEFAULT_MAX_RESULT_SIZE: usize = 64 * 1024 * 1024;
+    pub const DEFAULT_MAX_RESULT_SIZE: usize = 64 * MIB;
     /// The longest wait for a task unless set: under the server's default
     /// timeout, which also covers `Prefer: wait=`.
     pub const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(30);
@@ -246,7 +232,7 @@ impl RouterConfig {
             routes: config.section("routes")?,
             batch: config.section("batch")?,
         };
-        let defaults = std::iter::once(("batch".to_owned(), read.batch_for("")));
+        let defaults = std::iter::once(("batch".to_owned(), read.batch.clone()));
         let routes = read
             .routes
             .iter()
@@ -265,21 +251,13 @@ impl RouterConfig {
     /// `[routes."/path".batch]` section over `[batch]`. A route's schedule
     /// setting replaces the defaults' one, so `max_wait` there wins over a
     /// default `max_latency`.
-    #[must_use]
-    pub fn batch_for(&self, route: &str) -> BatchSettings {
+    pub(crate) fn batch_for(&self, route: &str) -> BatchConfig {
         let defaults = &self.batch;
-        let defaults = BatchSettings {
-            max_batch_size: defaults.max_batch_size,
-            max_queue: defaults.max_queue,
-            max_latency: defaults.max_latency,
-            max_wait: defaults.max_wait,
-            warm_up: defaults.warm_up,
-        };
         let Some(own) = self.routes.get(route).map(|route| &route.batch) else {
-            return defaults;
+            return defaults.clone();
         };
         let own_schedule = own.sets_schedule();
-        BatchSettings {
+        BatchConfig {
             max_batch_size: own.max_batch_size.or(defaults.max_batch_size),
             max_queue: own.max_queue.or(defaults.max_queue),
             max_latency: if own_schedule {
@@ -302,7 +280,7 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::time::Duration;
 
-    use super::{BatchSettings, Config, RouterConfig};
+    use super::{BatchConfig, Config, RouterConfig};
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -335,7 +313,7 @@ mod tests {
             config.batch_for("/other").max_latency,
             Some(Duration::from_secs(1))
         );
-        assert!(!BatchSettings::default().sets_schedule());
+        assert!(!BatchConfig::default().sets_schedule());
         assert!(!read("[batch]\nwarm_up = 5").batch_for("/x").sets_schedule());
     }
 
@@ -352,7 +330,7 @@ mod tests {
             "#,
         );
 
-        assert_eq!(config.server.max_body_size, 512 * 1024);
+        assert_eq!(config.server.max_body_size, Some(512 * 1024));
         let route = &config.routes["/transcribe"];
         assert_eq!(route.timeout, Some(Duration::from_mins(5)));
         assert_eq!(route.max_body_size, Some(100 * 1024 * 1024));

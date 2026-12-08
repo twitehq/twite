@@ -54,7 +54,8 @@ pub trait TaskStore: Send + Sync + 'static {
     fn remove(&self, id: Uuid) -> StoreFuture<'_, Option<TaskRecord>>;
 
     /// The tasks that are pending or running, with their requests: the ones
-    /// a restart interrupted.
+    /// a restart interrupted. Oldest first, by `created_at`, so that pending
+    /// tasks resume in submission order.
     fn unfinished(&self) -> StoreFuture<'_, Vec<TaskRecord>>;
 
     /// Removes the tasks that finished before `cutoff`.
@@ -132,6 +133,34 @@ pub struct TaskRecord {
 }
 
 impl TaskRecord {
+    /// A new pending task with its request, submitted at `created_at` to
+    /// `path`, of `route`.
+    ///
+    /// It has no idempotency key and retries no task: set
+    /// [`idempotency`](Self::idempotency) and [`retry_of`](Self::retry_of)
+    /// with struct update syntax.
+    #[must_use]
+    pub fn pending(
+        route: impl Into<String>,
+        path: impl Into<String>,
+        created_at: Timestamp,
+        request: StoredRequest,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            route: route.into(),
+            path: path.into(),
+            status: TaskStatus::Pending,
+            created_at,
+            started_at: None,
+            finished_at: None,
+            retry_of: None,
+            idempotency: None,
+            request: Some(request),
+            result: None,
+        }
+    }
+
     /// The task's status and timestamps, as the task routes answer them.
     #[must_use]
     pub fn info(&self) -> TaskInfo {
@@ -237,6 +266,49 @@ pub struct TaskUpdate {
 }
 
 impl TaskUpdate {
+    /// Starts a task's handler at `now`.
+    #[must_use]
+    pub const fn start(now: Timestamp) -> Self {
+        Self {
+            status: TaskStatus::Running,
+            started_at: Some(now),
+            finished_at: None,
+            result: None,
+            drop_request: false,
+        }
+    }
+
+    /// Cancels a task at `now`, keeping its request to retry it.
+    #[must_use]
+    pub const fn cancel(now: Timestamp) -> Self {
+        Self {
+            status: TaskStatus::Canceled,
+            started_at: None,
+            finished_at: Some(now),
+            result: None,
+            drop_request: false,
+        }
+    }
+
+    /// Finishes a task at `now` with its response: failed for an error
+    /// status, keeping its request to retry it, and completed otherwise,
+    /// dropping it.
+    #[must_use]
+    pub fn finish(now: Timestamp, result: StoredResponse) -> Self {
+        let failed = result.status.is_client_error() || result.status.is_server_error();
+        Self {
+            status: if failed {
+                TaskStatus::Failed
+            } else {
+                TaskStatus::Completed
+            },
+            started_at: None,
+            finished_at: Some(now),
+            result: Some(result),
+            drop_request: !failed,
+        }
+    }
+
     /// Applies the update to a record whose status allows it.
     pub(crate) fn apply(self, record: &mut TaskRecord) {
         record.status = self.status;
@@ -279,45 +351,38 @@ pub mod conformance {
     }
 
     fn record(route: &str, key: Option<&str>) -> TaskRecord {
+        record_at(route, key, 0)
+    }
+
+    fn record_at(route: &str, key: Option<&str>, created_at: i64) -> TaskRecord {
         let mut headers = HeaderMap::new();
         headers.insert("content-type", HeaderValue::from_static("text/plain"));
+        let request = StoredRequest {
+            method: Method::POST,
+            uri: "/echo?x=1".parse().unwrap(),
+            headers,
+            body: Bytes::from_static(b"hello"),
+        };
         TaskRecord {
-            id: Uuid::new_v4(),
-            route: route.to_owned(),
-            path: route.to_owned(),
-            status: TaskStatus::Pending,
-            created_at: at(0),
-            started_at: None,
-            finished_at: None,
-            retry_of: None,
             idempotency: key.map(|key| Idempotency {
                 key: key.to_owned(),
                 fingerprint: [7; 32],
             }),
-            request: Some(StoredRequest {
-                method: Method::POST,
-                uri: "/echo?x=1".parse().unwrap(),
-                headers,
-                body: Bytes::from_static(b"hello"),
-            }),
-            result: None,
+            ..TaskRecord::pending(route, route, at(created_at), request)
         }
     }
 
     fn finish(at_second: i64) -> TaskUpdate {
         let mut headers = HeaderMap::new();
         headers.insert("x-answer", HeaderValue::from_static("yes"));
-        TaskUpdate {
-            status: TaskStatus::Completed,
-            started_at: None,
-            finished_at: Some(at(at_second)),
-            result: Some(StoredResponse {
+        TaskUpdate::finish(
+            at(at_second),
+            StoredResponse {
                 status: StatusCode::OK,
                 headers,
                 body: Bytes::from_static(b"HELLO"),
-            }),
-            drop_request: true,
-        }
+            },
+        )
     }
 
     /// Runs the tests on `store`, which must be empty.
@@ -361,13 +426,7 @@ pub mod conformance {
         ));
 
         // Updates apply only from the expected statuses.
-        let start = TaskUpdate {
-            status: TaskStatus::Running,
-            started_at: Some(at(1)),
-            finished_at: None,
-            result: None,
-            drop_request: false,
-        };
+        let start = TaskUpdate::start(at(1));
         let wrong = store
             .update(first.id, &[TaskStatus::Running], start.clone())
             .await
@@ -417,5 +476,20 @@ pub mod conformance {
         store.insert(gone.clone()).await.unwrap();
         assert_eq!(store.remove(gone.id).await.unwrap().unwrap().id, gone.id);
         assert!(store.remove(gone.id).await.unwrap().is_none());
+
+        // Unfinished tasks come oldest first, whatever their insertion order.
+        let [late, early, middle] = [30, 10, 20].map(|second| record_at("/order", None, second));
+        for record in [&late, &early, &middle] {
+            store.insert(record.clone()).await.unwrap();
+        }
+        let ordered: Vec<Uuid> = store
+            .unfinished()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|record| record.route == "/order")
+            .map(|record| record.id)
+            .collect();
+        assert_eq!(ordered, [early.id, middle.id, late.id]);
     }
 }

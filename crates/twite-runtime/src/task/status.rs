@@ -1,5 +1,8 @@
 //! [`TaskStatus`], [`TaskInfo`], and the codes of task errors.
 
+use std::fmt;
+use std::str::FromStr;
+
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +57,15 @@ pub enum TaskStatus {
 }
 
 impl TaskStatus {
+    /// Every status, in the order of a task's life.
+    const ALL: [Self; 5] = [
+        Self::Pending,
+        Self::Running,
+        Self::Completed,
+        Self::Failed,
+        Self::Canceled,
+    ];
+
     /// The status's name, as it is serialized: `"pending"` for
     /// [`Pending`](Self::Pending).
     #[must_use]
@@ -67,20 +79,6 @@ impl TaskStatus {
         }
     }
 
-    /// The status named `name`, as [`as_str`](Self::as_str) names it.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        [
-            Self::Pending,
-            Self::Running,
-            Self::Completed,
-            Self::Failed,
-            Self::Canceled,
-        ]
-        .into_iter()
-        .find(|status| status.as_str() == name)
-    }
-
     /// Whether the task has stopped: completed, failed or cancelled.
     #[must_use]
     pub const fn is_finished(self) -> bool {
@@ -88,7 +86,32 @@ impl TaskStatus {
     }
 }
 
-/// A task's status and timestamps, as `GET /tasks/{id}` returns them.
+/// Reads a status's name, as [`as_str`](TaskStatus::as_str) writes it.
+impl FromStr for TaskStatus {
+    type Err = UnknownStatus;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.as_str() == name)
+            .ok_or(UnknownStatus)
+    }
+}
+
+/// The error of parsing a name that is not a [`TaskStatus`]'s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownStatus;
+
+impl fmt::Display for UnknownStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unknown task status")
+    }
+}
+
+impl std::error::Error for UnknownStatus {}
+
+/// A task's status and timestamps, as `GET {endpoint}/tasks/{id}` returns
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct TaskInfo {
@@ -106,28 +129,22 @@ pub struct TaskInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<Timestamp>,
     /// The task this one retries, for a task made with
-    /// `POST /tasks/{id}/retry`.
+    /// `POST {endpoint}/tasks/{id}/retry`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_of: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::TaskStatus;
+    use super::{TaskStatus, UnknownStatus};
 
     #[test]
     fn statuses_are_named_as_serialized() {
-        for status in [
-            TaskStatus::Pending,
-            TaskStatus::Running,
-            TaskStatus::Completed,
-            TaskStatus::Failed,
-            TaskStatus::Canceled,
-        ] {
+        for status in TaskStatus::ALL {
             let json = serde_json::to_string(&status).unwrap();
             assert_eq!(json, format!("\"{}\"", status.as_str()));
-            assert_eq!(TaskStatus::from_name(status.as_str()), Some(status));
+            assert_eq!(status.as_str().parse(), Ok(status));
         }
-        assert_eq!(TaskStatus::from_name("done"), None);
+        assert_eq!("done".parse::<TaskStatus>(), Err(UnknownStatus));
     }
 }

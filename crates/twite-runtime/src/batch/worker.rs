@@ -1,7 +1,6 @@
 //! The task that collects requests into batches and runs them.
 
 use std::collections::VecDeque;
-use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -14,6 +13,7 @@ use tower::{Service, ServiceExt as _};
 use twite_core::{Error, Result};
 
 use super::LATENCY_EXCEEDED;
+use super::model::count;
 use super::output::{self, BatchOutput};
 use super::schedule::{Decision, QueueView, Schedule};
 use crate::telemetry;
@@ -48,11 +48,22 @@ impl Shared {
         }
     }
 
-    /// Counts a rejected request in
-    /// [`BATCH_REJECTED`](telemetry::BATCH_REJECTED).
-    pub(super) fn count_rejected(&self, reason: &'static str) {
-        counter!(telemetry::BATCH_REJECTED, "batch" => self.name.to_string(), "reason" => reason)
+    /// The overload error for a rejected request, with a `Retry-After` when
+    /// the schedule can estimate one, counted in
+    /// [`BATCH_REJECTED`](telemetry::BATCH_REJECTED) under `reason`.
+    pub(super) fn reject(
+        &self,
+        reason: &'static str,
+        code: &'static str,
+        message: &'static str,
+    ) -> Error {
+        counter!(telemetry::BATCH_REJECTED, "batch" => Arc::clone(&self.name), "reason" => reason)
             .increment(1);
+        let error = Error::overloaded(message).with_code(code);
+        match self.drain_estimate() {
+            Some(retry_after) => error.with_retry_after(retry_after),
+            None => error,
+        }
     }
 
     /// Reserves a place in the queue, or returns `false` if it is full.
@@ -110,7 +121,6 @@ pub(super) struct Worker<S, In, Out> {
     shared: Arc<Shared>,
     /// Every handle is gone: run what is left, then stop.
     closed: bool,
-    outputs: PhantomData<fn() -> Out>,
 }
 
 impl<S, In, Out> Worker<S, In, Out>
@@ -138,7 +148,6 @@ where
             arrivals: Arrivals::default(),
             shared,
             closed: false,
-            outputs: PhantomData,
         }
     }
 
@@ -148,10 +157,8 @@ where
                 if self.closed {
                     break;
                 }
-                match self.messages.recv().await {
-                    Some(item) => self.accept(item),
-                    None => self.closed = true,
-                }
+                let item = self.messages.recv().await;
+                self.receive(item);
             }
             while let Ok(item) = self.messages.try_recv() {
                 self.accept(item);
@@ -213,7 +220,7 @@ where
         let size = size.min(self.queue.len()).min(self.max_batch_size);
         let started = Instant::now();
         let queue_duration =
-            histogram!(telemetry::BATCH_QUEUE_DURATION, "batch" => self.shared.name.to_string());
+            histogram!(telemetry::BATCH_QUEUE_DURATION, "batch" => Arc::clone(&self.shared.name));
         let (inputs, waiting): (Vec<_>, Vec<_>) = self
             .queue
             .drain(..size)
@@ -227,9 +234,10 @@ where
         let results = self.execute(inputs).await;
         let duration = started.elapsed();
         self.record(size, duration);
-        let batch = self.shared.name.to_string();
-        histogram!(telemetry::BATCH_SIZE, "batch" => batch.clone()).record(count(size));
-        histogram!(telemetry::BATCH_DURATION, "batch" => batch).record(duration.as_secs_f64());
+        let batch = &self.shared.name;
+        histogram!(telemetry::BATCH_SIZE, "batch" => Arc::clone(batch)).record(count(size));
+        histogram!(telemetry::BATCH_DURATION, "batch" => Arc::clone(batch))
+            .record(duration.as_secs_f64());
 
         for (respond, result) in waiting.into_iter().zip(results) {
             // The caller may have stopped waiting while the batch ran.
@@ -261,12 +269,11 @@ where
     fn shed_oldest(&mut self) {
         if let Some(item) = self.queue.pop_front() {
             self.shared.release(1);
-            let mut error = Error::overloaded("The request could not be processed in time.")
-                .with_code(LATENCY_EXCEEDED);
-            if let Some(retry_after) = self.shared.drain_estimate() {
-                error = error.with_retry_after(retry_after);
-            }
-            self.shared.count_rejected("latency_exceeded");
+            let error = self.shared.reject(
+                "latency_exceeded",
+                LATENCY_EXCEEDED,
+                "The request could not be processed in time.",
+            );
             item.respond.send(Err(error)).ok();
         }
     }
@@ -328,10 +335,4 @@ where
 /// of a batch whose service panicked.
 fn panicked<Out>(len: usize, panic: &(dyn std::any::Any + Send)) -> Vec<Result<Out>> {
     output::replicate(Error::from_panic(panic), len)
-}
-
-/// A batch size as `f64`, for metrics. Batch sizes are far below where `f64`
-/// loses precision.
-fn count(n: usize) -> f64 {
-    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
 }

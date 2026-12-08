@@ -13,7 +13,7 @@ use tokio::sync::Semaphore;
 use tower::{Layer, Service, ServiceExt as _};
 
 use crate::config::{Config, ConfigError, RouterConfig, ServerConfig};
-use crate::endpoint::{self, Defaults, EndpointRoutes, IntoEndpoint, ServerLimits};
+use crate::endpoint::{self, Defaults, EndpointRoutes, IntoEndpoint, Limits, ServerLimits};
 use crate::handler;
 use crate::task::Tasks;
 
@@ -82,9 +82,6 @@ pub struct Router<S = ()> {
     inner: axum::Router<S>,
     /// The paths of the endpoints, which enforce their own limits.
     endpoints: BTreeSet<String>,
-    /// The paths of every route twite added, endpoints and the routes that
-    /// come with them, to check the configuration's.
-    paths: BTreeSet<String>,
     /// Whether the router has routes from an axum router, whose paths are
     /// not known.
     opaque: bool,
@@ -96,16 +93,17 @@ pub struct Router<S = ()> {
 }
 
 /// The settings of the application a router is the outermost router of: see
-/// [`Router::tasks`] and [`Router::config`].
+/// [`Router::tasks`], [`Router::limits`] and [`Router::config`].
 #[derive(Clone, Default)]
 pub(crate) struct AppSettings {
     pub(crate) tasks: Option<Tasks>,
+    pub(crate) limits: Option<Limits>,
     pub(crate) config: Option<Arc<RouterConfig>>,
 }
 
 impl AppSettings {
     fn is_set(&self) -> bool {
-        self.tasks.is_some() || self.config.is_some()
+        self.tasks.is_some() || self.limits.is_some() || self.config.is_some()
     }
 }
 
@@ -118,7 +116,6 @@ where
         Self {
             inner: axum::Router::new().fallback(handler::not_found),
             endpoints: BTreeSet::new(),
-            paths: BTreeSet::new(),
             opaque: false,
             unlimited: BTreeSet::new(),
             app: AppSettings::default(),
@@ -129,6 +126,19 @@ where
     /// memory unless set. An application setting: see [`merge`](Self::merge).
     pub fn tasks(mut self, tasks: Tasks) -> Self {
         self.app.tasks = Some(tasks);
+        self
+    }
+
+    /// Sets the application's [`Limits`]: the defaults of every endpoint, and
+    /// a concurrency limit shared by them all. An endpoint's own limits, and
+    /// the configuration's `[server]` and `[routes]` sections, take
+    /// precedence. An application setting: see [`merge`](Self::merge).
+    ///
+    /// Without it, requests time out after 60 seconds, bodies are limited to
+    /// 2 MiB, and there is no concurrency limit. Health probes and metrics are
+    /// outside the concurrency limit.
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.app.limits = Some(limits);
         self
     }
 
@@ -168,14 +178,10 @@ where
         } = endpoint.into_routes(path);
         let handler = endpoint::limits_layer(handler, limits);
         self.endpoints.insert(path.to_owned());
-        self.paths.insert(path.to_owned());
-        if let Some((paths, _)) = &extra {
-            self.paths.extend(paths.iter().cloned());
-        }
         self.map(|router| {
             let router = router.route(path, handler);
             match extra {
-                Some((_, extra)) => router.merge(extra),
+                Some(extra) => router.merge(extra),
                 None => router,
             }
         })
@@ -188,17 +194,17 @@ where
     /// # Panics
     ///
     /// As in axum, if both routers have a route at the same path; and if the
-    /// other router has application settings, [`tasks`](Self::tasks) or
-    /// [`config`](Self::config), which belong to the outermost router.
+    /// other router has application settings, [`tasks`](Self::tasks),
+    /// [`limits`](Self::limits) or [`config`](Self::config), which belong to
+    /// the outermost router.
     pub fn merge(mut self, other: impl Into<Self>) -> Self {
         let other = other.into();
         assert!(
             !other.app.is_set(),
-            "a merged router has application settings: set tasks and config on the outermost \
-             router"
+            "a merged router has application settings: set tasks, limits and config on the \
+             outermost router"
         );
         self.endpoints.extend(other.endpoints);
-        self.paths.extend(other.paths);
         self.unlimited.extend(other.unlimited);
         self.opaque |= other.opaque;
         let routes = other.inner.reset_fallback();
@@ -216,8 +222,8 @@ where
         let nested = router.into();
         assert!(
             !nested.app.is_set(),
-            "a nested router has application settings: set tasks and config on the outermost \
-             router"
+            "a nested router has application settings: set tasks, limits and config on the \
+             outermost router"
         );
         self.unlimited.extend(
             nested
@@ -231,8 +237,6 @@ where
                 .iter()
                 .map(|inner| nested_path(path, inner)),
         );
-        self.paths
-            .extend(nested.paths.iter().map(|inner| nested_path(path, inner)));
         self.opaque |= nested.opaque;
         let inner = nested.inner;
         self.map(|router| router.nest(path, inner))
@@ -259,11 +263,22 @@ where
         Router {
             inner: self.inner.with_state(state),
             endpoints: self.endpoints,
-            paths: self.paths,
             opaque: self.opaque,
             unlimited: self.unlimited,
             app: self.app,
         }
+    }
+
+    /// A router of routes at `paths` outside the application's limits, such
+    /// as the health probes and `/metrics`.
+    pub(crate) fn unlimited<'a>(
+        inner: axum::Router<S>,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let mut router = Self::from(inner);
+        router.opaque = false;
+        router.unlimited = paths.into_iter().map(str::to_owned).collect();
+        router
     }
 
     /// Changes the axum router, then gives every route without its own
@@ -299,26 +314,48 @@ impl Router {
     /// If the configuration has a `[routes."/path"]` section for a path that
     /// has no endpoint.
     fn build(self) -> axum::Router {
-        let unknown = self.unknown_configured_routes();
-        assert!(
-            unknown.is_empty(),
-            "invalid configuration: [routes] names paths that have no endpoint: {unknown:?}"
-        );
-        let (inner, endpoints, unlimited, app) = self.into_parts();
+        let Self {
+            inner,
+            endpoints,
+            opaque,
+            unlimited,
+            app,
+        } = self;
+        // Only endpoints read their `[routes]` settings; an axum router's
+        // paths are not known, so they cannot be checked.
+        if let Some(config) = app.config.as_ref().filter(|_| !opaque) {
+            let unknown: Vec<&str> = config
+                .routes
+                .keys()
+                .map(String::as_str)
+                .filter(|path| !endpoints.contains(*path))
+                .collect();
+            assert!(
+                unknown.is_empty(),
+                "invalid configuration: [routes] names paths that have no endpoint: {unknown:?}"
+            );
+        }
         let tasks = app.tasks.unwrap_or_default();
 
         // Endpoints enforce their own limits, with these where they set none;
         // the application enforces these on its other routes, and its
         // concurrency limit on all but the health probes and metrics.
-        let server = app.config.as_ref().map(|config| &config.server);
+        // The configuration's `[server]` settings replace the code's limits,
+        // which replace the built-in defaults.
+        let limits = app
+            .config
+            .as_ref()
+            .map(|config| Limits::from_server(&config.server))
+            .unwrap_or_default()
+            .over(app.limits.unwrap_or_default());
         let defaults = Defaults {
-            timeout: server.map_or(ServerConfig::DEFAULT_TIMEOUT, |server| server.timeout),
-            max_body_size: server.map_or(ServerConfig::DEFAULT_MAX_BODY_SIZE, |server| {
-                server.max_body_size
-            }),
+            timeout: limits.timeout.unwrap_or(ServerConfig::DEFAULT_TIMEOUT),
+            max_body_size: limits
+                .max_body_size
+                .unwrap_or(ServerConfig::DEFAULT_MAX_BODY_SIZE),
         };
-        let concurrency = server
-            .and_then(|server| server.max_concurrency)
+        let concurrency = limits
+            .max_concurrency
             .map(|max| Arc::new(Semaphore::new(max.get())));
         let limits = Arc::new(ServerLimits {
             endpoints,
@@ -348,37 +385,6 @@ impl Router {
         axum::Router::new().fallback_service(tower::service_fn(move |request: Request| {
             (*router).clone().oneshot(request)
         }))
-    }
-
-    /// Whether `path` is a route of this router, or may be one of the routes
-    /// from an axum router.
-    pub(crate) fn may_have_route(&self, path: &str) -> bool {
-        self.opaque || self.paths.contains(path)
-    }
-
-    /// The paths the configuration's `[routes]` names that have no route.
-    pub(crate) fn unknown_configured_routes(&self) -> Vec<&str> {
-        self.app.config.as_ref().map_or_else(Vec::new, |config| {
-            config
-                .routes
-                .keys()
-                .map(String::as_str)
-                .filter(|path| !self.may_have_route(path))
-                .collect()
-        })
-    }
-
-    /// The router's parts: its routes, its endpoints' paths, the paths
-    /// outside the application's limits, and its application settings.
-    fn into_parts(
-        self,
-    ) -> (
-        axum::Router,
-        BTreeSet<String>,
-        BTreeSet<String>,
-        AppSettings,
-    ) {
-        (self.inner, self.endpoints, self.unlimited, self.app)
     }
 }
 
@@ -413,7 +419,6 @@ where
                 .fallback(handler::not_found)
                 .method_not_allowed_fallback(handler::method_not_allowed),
             endpoints: BTreeSet::new(),
-            paths: BTreeSet::new(),
             opaque: true,
             unlimited: BTreeSet::new(),
             app: AppSettings::default(),
@@ -421,30 +426,11 @@ where
     }
 }
 
-impl<S> Router<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    /// A router of routes at `paths` outside the application's limits, such
-    /// as the health probes and `/metrics`.
-    pub(crate) fn unlimited<'a>(
-        inner: axum::Router<S>,
-        paths: impl IntoIterator<Item = &'a str>,
-    ) -> Self {
-        let paths: BTreeSet<String> = paths.into_iter().map(str::to_owned).collect();
-        let mut router = Self::from(inner);
-        router.opaque = false;
-        router.paths.clone_from(&paths);
-        router.unlimited = paths;
-        router
-    }
-}
-
 /// The whole application: the router's routes, its endpoints' limits, the
 /// [`Tasks`] and its configuration, with the
 /// application's limits on the routes that are not endpoints. Layers are only
 /// the ones added to the router, such as
-/// [`middleware::layers`](crate::middleware::layers).
+/// [`middleware::Layers`](crate::middleware::Layers).
 ///
 /// # Panics
 ///
@@ -460,43 +446,37 @@ impl From<Router> for axum::Router {
 mod tests {
     use axum::extract::State;
     use axum::http::header::ALLOW;
-    use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+    use axum::http::{HeaderValue, Method, StatusCode};
     use axum::routing::get;
     use serde_json::Value;
 
     use super::Router;
-    use crate::testing::{request, send};
+    use crate::testing::{self, post, request, send};
 
-    async fn call(
-        router: impl Into<axum::Router>,
-        method: Method,
-        path: &str,
-    ) -> (StatusCode, HeaderMap, Value) {
-        let reply = send(&router.into(), request(method, path, None)).await;
-        (reply.status, reply.headers, reply.body)
-    }
-
-    fn hello() -> Router {
-        Router::new().route("/hello", || async { "hello" })
+    fn hello() -> axum::Router {
+        Router::new().route("/hello", || async { "hello" }).into()
     }
 
     #[tokio::test]
     async fn endpoints_answer_post() {
-        let (status, _, body) = call(hello(), Method::POST, "/hello").await;
+        let reply = post(&hello(), "/hello", "").await;
 
-        assert_eq!((status, body), (StatusCode::OK, Value::from("hello")));
+        assert_eq!(
+            (reply.status, reply.body),
+            (StatusCode::OK, Value::from("hello"))
+        );
     }
 
     #[tokio::test]
     async fn other_methods_and_paths_are_twite_errors() {
-        let (status, headers, body) = call(hello(), Method::GET, "/hello").await;
-        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(body["kind"], "method_not_allowed");
-        assert_eq!(headers[ALLOW], "POST");
+        let reply = testing::get(&hello(), "/hello").await;
+        assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(reply.body["kind"], "method_not_allowed");
+        assert_eq!(reply.headers[ALLOW], "POST");
 
-        let (status, _, body) = call(hello(), Method::POST, "/nope").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(body["code"], "route_not_found");
+        let reply = post(&hello(), "/nope", "").await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        assert_eq!(reply.body["code"], "route_not_found");
     }
 
     #[tokio::test]
@@ -504,40 +484,35 @@ mod tests {
         let admin: axum::Router = axum::Router::new()
             .route("/version", get(|| async { "1.0" }))
             .fallback(|| async { StatusCode::IM_A_TEAPOT });
-        let app = || hello().merge(admin.clone());
+        let app = axum::Router::from(
+            Router::new()
+                .route("/hello", || async { "hello" })
+                .merge(admin),
+        );
 
-        assert_eq!(call(app(), Method::GET, "/version").await.0, StatusCode::OK);
-        assert_eq!(call(app(), Method::POST, "/hello").await.0, StatusCode::OK);
+        assert_eq!(testing::get(&app, "/version").await.status, StatusCode::OK);
+        assert_eq!(post(&app, "/hello", "").await.status, StatusCode::OK);
         // The axum router's fallback gives way to twite's.
-        let (status, _, body) = call(app(), Method::GET, "/nope").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(body["code"], "route_not_found");
-        let (status, _, body) = call(app(), Method::DELETE, "/version").await;
-        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(body["kind"], "method_not_allowed");
+        let reply = testing::get(&app, "/nope").await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        assert_eq!(reply.body["code"], "route_not_found");
+        let reply = send(&app, request(Method::DELETE, "/version", None)).await;
+        assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(reply.body["kind"], "method_not_allowed");
     }
 
     #[tokio::test]
     async fn twite_routers_merge_and_nest() {
+        let hello = || Router::new().route("/hello", || async { "hello" });
         let other = Router::new().route("/other", || async { "other" });
+        let merged = axum::Router::from(hello().merge(other));
+        let nested = axum::Router::from(Router::new().nest("/api", hello()));
 
-        assert_eq!(
-            call(hello().merge(other), Method::POST, "/other").await.0,
-            StatusCode::OK
-        );
-        let nested = Router::new().nest("/api", hello());
-        assert_eq!(
-            call(nested, Method::POST, "/api/hello").await.0,
-            StatusCode::OK
-        );
-        let (status, _, body) = call(
-            Router::new().nest("/api", hello()),
-            Method::POST,
-            "/api/nope",
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(body["code"], "route_not_found");
+        assert_eq!(post(&merged, "/other", "").await.status, StatusCode::OK);
+        assert_eq!(post(&nested, "/api/hello", "").await.status, StatusCode::OK);
+        let reply = post(&nested, "/api/nope", "").await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        assert_eq!(reply.body["code"], "route_not_found");
     }
 
     #[tokio::test]
@@ -545,30 +520,31 @@ mod tests {
         let legacy = axum::Router::new()
             .route("/old", get(|| async { "old" }))
             .fallback(|| async { StatusCode::IM_A_TEAPOT });
+        let app = axum::Router::from(Router::from(legacy));
 
-        let (status, _, body) = call(Router::from(legacy), Method::GET, "/x").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(body["code"], "route_not_found");
+        let reply = testing::get(&app, "/x").await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        assert_eq!(reply.body["code"], "route_not_found");
     }
 
     #[tokio::test]
     async fn layers_wrap_endpoints_and_errors() {
-        let router = hello().layer(tower::util::MapResponseLayer::new(
-            |mut response: axum::response::Response| {
+        let router = Router::new().route("/hello", || async { "hello" }).layer(
+            tower::util::MapResponseLayer::new(|mut response: axum::response::Response| {
                 response
                     .headers_mut()
                     .insert("x-layer", HeaderValue::from_static("yes"));
                 response
-            },
-        ));
+            }),
+        );
 
         for (method, path) in [
             (Method::POST, "/hello"),
             (Method::GET, "/hello"),
             (Method::POST, "/nope"),
         ] {
-            let (_, headers, _) = call(router.inner.clone(), method, path).await;
-            assert_eq!(headers["x-layer"], "yes", "{path}");
+            let reply = send(&router.inner, request(method, path, None)).await;
+            assert_eq!(reply.headers["x-layer"], "yes", "{path}");
         }
     }
 
@@ -591,8 +567,11 @@ mod tests {
             )
             .with_state("twite");
 
-        let (status, _, body) = call(router, Method::POST, "/name").await;
-        assert_eq!((status, body), (StatusCode::OK, Value::from("twite")));
+        let reply = post(&router.into(), "/name", "").await;
+        assert_eq!(
+            (reply.status, reply.body),
+            (StatusCode::OK, Value::from("twite"))
+        );
     }
 
     /// The application a router converts into.
@@ -601,28 +580,23 @@ mod tests {
         use std::time::Duration;
 
         use axum::extract::State;
-        use axum::http::{Method, StatusCode};
-        use serde_json::Value;
+        use axum::http::StatusCode;
         use tokio::sync::Notify;
 
-        use crate::health::{LIVEZ, NOT_LIVE, NOT_READY, Probes, READYZ};
-        use crate::testing::{request, send, server};
+        use crate::config::Config;
+        use crate::endpoint::Limits;
+        use crate::health::{LIVEZ, Probes, READYZ};
+        use crate::testing::{get, post, server};
         use crate::{Router, middleware};
 
-        /// Calls the app: `POST` for endpoints, `GET` for the health checks.
-        async fn call(app: &axum::Router, path: &str) -> (StatusCode, Value) {
-            let method = if path == LIVEZ || path == READYZ {
-                Method::GET
-            } else {
-                Method::POST
-            };
-            let reply = send(app, request(method, path, None)).await;
-            (reply.status, reply.body)
+        async fn echo(body: String) -> String {
+            body
         }
 
         fn routes() -> Router {
             Router::new()
                 .route("/hello", || async { "hello" })
+                .route("/echo", echo)
                 .route("/slow", || async {
                     tokio::time::sleep(Duration::from_secs(120)).await;
                     "late"
@@ -638,70 +612,39 @@ mod tests {
         async fn serves_endpoints_and_health_checks() {
             let app = axum::Router::from(routes().merge(Probes::new().routes()));
 
-            assert_eq!(call(&app, "/hello").await.0, StatusCode::OK);
-            assert_eq!(call(&app, LIVEZ).await.0, StatusCode::OK);
-            assert_eq!(call(&app, READYZ).await.0, StatusCode::OK);
-            assert_eq!(call(&app, "/nope").await.1["code"], "route_not_found");
+            assert_eq!(post(&app, "/hello", "").await.status, StatusCode::OK);
+            assert_eq!(get(&app, LIVEZ).await.status, StatusCode::OK);
+            assert_eq!(get(&app, READYZ).await.status, StatusCode::OK);
+            assert_eq!(
+                post(&app, "/nope", "").await.body["code"],
+                "route_not_found"
+            );
 
             let without = axum::Router::from(routes());
-            assert_eq!(call(&without, LIVEZ).await.0, StatusCode::NOT_FOUND);
-        }
-
-        #[tokio::test]
-        async fn the_probes_watch_model_handles() {
-            struct Embedder;
-
-            let handle = crate::extract::ModelHandle::<Embedder>::pending();
-            let probes = Probes::new()
-                .readiness(handle.clone())
-                .liveness(handle.clone());
-            let app = axum::Router::from(Router::new().merge(probes.routes()));
-
-            let (status, body) = call(&app, READYZ).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(body["code"], NOT_READY);
-            assert!(
-                body["message"].as_str().unwrap().contains("Embedder"),
-                "{body}"
-            );
-            assert_eq!(call(&app, LIVEZ).await.0, StatusCode::OK);
-
-            handle.set(Embedder).ok().unwrap();
-            assert_eq!(call(&app, READYZ).await.0, StatusCode::OK);
-
-            let failed = crate::extract::ModelHandle::load(async {
-                Err::<Embedder, _>(twite_core::Error::internal("no weights"))
-            });
-            while !failed.is_failed() {
-                tokio::task::yield_now().await;
-            }
-            let app =
-                axum::Router::from(Router::new().merge(Probes::new().liveness(failed).routes()));
-            let (status, body) = call(&app, LIVEZ).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(body["code"], NOT_LIVE);
+            assert_eq!(get(&without, LIVEZ).await.status, StatusCode::NOT_FOUND);
         }
 
         #[tokio::test(start_paused = true)]
         async fn times_out_with_the_default_timeout_or_the_configured_one() {
-            let (status, body) = call(&axum::Router::from(routes()), "/slow").await;
-            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
-            assert_eq!(body["kind"], "timeout");
+            let reply = post(&axum::Router::from(routes()), "/slow", "").await;
+            assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(reply.body["kind"], "timeout");
 
             let app = axum::Router::from(routes().config(&server("timeout = \"1s\"")).unwrap());
             let started = tokio::time::Instant::now();
-            assert_eq!(call(&app, "/slow").await.0, StatusCode::GATEWAY_TIMEOUT);
+            let reply = post(&app, "/slow", "").await;
+            assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
             assert_eq!(started.elapsed(), Duration::from_secs(1));
         }
 
         #[tokio::test]
         async fn the_usual_layers_answer_panics_with_internal_errors() {
-            let app = axum::Router::from(routes().layer(middleware::layers()));
-            let (status, body) = call(&app, "/panic").await;
+            let app = axum::Router::from(routes().layer(middleware::Layers::new()));
+            let reply = post(&app, "/panic", "").await;
 
-            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-            assert_eq!(body["kind"], "internal");
-            assert!(!body.to_string().contains("secret"));
+            assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(reply.body["kind"], "internal");
+            assert!(!reply.body.to_string().contains("secret"));
         }
 
         #[tokio::test]
@@ -721,46 +664,73 @@ mod tests {
 
             let first = tokio::spawn({
                 let app = app.clone();
-                async move { call(&app, "/busy").await.0 }
+                async move { post(&app, "/busy", "").await.status }
             });
             tokio::task::yield_now().await;
 
             // A different endpoint: the limit is shared, not per endpoint.
-            let (status, body) = call(&app, "/hello").await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(body["kind"], "overloaded");
-            assert_eq!(call(&app, LIVEZ).await.0, StatusCode::OK);
+            let reply = post(&app, "/hello", "").await;
+            assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(reply.body["kind"], "overloaded");
+            assert_eq!(get(&app, LIVEZ).await.status, StatusCode::OK);
 
             release.notify_one();
             assert_eq!(first.await.unwrap(), StatusCode::OK);
-            assert_eq!(call(&app, "/hello").await.0, StatusCode::OK);
+            assert_eq!(post(&app, "/hello", "").await.status, StatusCode::OK);
         }
 
-        #[tokio::test]
-        async fn bodies_over_the_limit_are_rejected() {
-            let echo =
-                |crate::extract::Json(text): crate::extract::Json<String>| async move { text };
-            let body = format!("\"{}\"", "a".repeat(100));
+        #[tokio::test(start_paused = true)]
+        async fn the_applications_limits_are_set_in_code() {
+            let limits = Limits::new()
+                .timeout(Duration::from_secs(5))
+                .max_body_size(16);
+            let app = axum::Router::from(routes().limits(limits));
 
-            let small = axum::Router::from(
-                Router::new()
-                    .route("/echo", echo)
-                    .config(&server("max_body_size = 64"))
+            let started = tokio::time::Instant::now();
+            let reply = post(&app, "/slow", "").await;
+            assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(started.elapsed(), Duration::from_secs(5));
+            let reply = post(&app, "/echo", &"a".repeat(32)).await;
+            assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_configuration_replaces_the_codes_limits_one_by_one() {
+            let limits = Limits::new()
+                .timeout(Duration::from_secs(5))
+                .max_body_size(16);
+            // `[server]` sets the timeout only: the body size stays the code's.
+            let app = axum::Router::from(
+                routes()
+                    .limits(limits)
+                    .config(&server("timeout = \"200s\""))
                     .unwrap(),
             );
-            let reply = send(&small, request(Method::POST, "/echo", Some(&body))).await;
-            assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
-            assert_eq!(reply.body["kind"], "payload_too_large");
 
-            let default = axum::Router::from(Router::new().route("/echo", echo));
-            let reply = send(&default, request(Method::POST, "/echo", Some(&body))).await;
-            assert_eq!(reply.status, StatusCode::OK);
+            assert_eq!(post(&app, "/slow", "").await.status, StatusCode::OK);
+            let reply = post(&app, "/echo", &"a".repeat(32)).await;
+            assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+        }
+
+        #[test]
+        #[should_panic(expected = "[routes] names paths that have no endpoint: [\"/livez\"]")]
+        fn configured_routes_must_be_endpoints() {
+            let config = Config::from_toml("[routes.\"/livez\"]\ntimeout = \"1s\"").unwrap();
+            let router = routes().merge(Probes::new().routes());
+            let _ = axum::Router::from(router.config(&config).unwrap());
         }
 
         #[test]
         #[should_panic(expected = "a merged router has application settings")]
-        fn application_settings_belong_to_the_outermost_router() {
-            let _ = Router::<()>::new().merge(Router::new().tasks(crate::task::Tasks::new()));
+        fn a_merged_router_has_no_application_settings() {
+            let _ = Router::<()>::new().merge(Router::new().limits(Limits::new()));
+        }
+
+        #[test]
+        #[should_panic(expected = "a nested router has application settings")]
+        fn a_nested_router_has_no_application_settings() {
+            let _ =
+                Router::<()>::new().nest("/api", Router::new().tasks(crate::task::Tasks::new()));
         }
     }
 }

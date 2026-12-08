@@ -25,9 +25,11 @@ pub(super) struct LatencyModel {
 }
 
 impl LatencyModel {
-    /// A model with no samples yet. Until the first batches are recorded, it
-    /// assumes a batch of `n` takes `n` thirtieths of `budget` (twice that per
-    /// item, capped at 2 s) plus one thirtieth (capped at 1 s).
+    /// A model with no samples yet, with a prior based on `budget`.
+    ///
+    /// Until the first batches are recorded, it assumes each item takes two
+    /// thirtieths of `budget` (at most 2 s) and every batch one thirtieth more
+    /// (at most 1 s).
     pub(super) fn new(budget: Duration) -> Self {
         let budget = budget.as_secs_f64();
         Self {
@@ -78,7 +80,7 @@ impl LatencyModel {
 }
 
 /// A count as `f64`. Batch sizes are far below where `f64` loses precision.
-fn count(n: usize) -> f64 {
+pub(super) fn count(n: usize) -> f64 {
     f64::from(u32::try_from(n).unwrap_or(u32::MAX))
 }
 

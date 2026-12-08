@@ -10,6 +10,7 @@ members = [
     "./crates/twite-macros",
     "./crates/twite-runtime",
     "./crates/twite-sqlite",
+    "./examples/*",
 ]
 
 [workspace.package]
@@ -17,11 +18,10 @@ version = "0.1.0"
 rust-version = "1.99"
 edition = "2024"
 license = "MIT"
-publish = true
+publish = false
 
 authors = ["Oleh Martsokha <o.martsokha@gmail.com>"]
 repository = "https://github.com/twitehq/twite"
-documentation = "https://docs.rs/twite"
 
 # Shared lints for every crate (opt in with `[lints] workspace = true`).
 # The whole of `clippy::pedantic` is denied.
@@ -41,6 +41,7 @@ allow_attributes_without_reason = "deny"
 # See for more details: https://github.com/rust-lang/cargo/issues/11329
 
 # Internal crates
+twite = { path = "./crates/twite", version = "0.1.0" }
 twite-config = { path = "./crates/twite-config", version = "0.1.0" }
 twite-core = { path = "./crates/twite-core", version = "0.1.0" }
 twite-macros = { path = "./crates/twite-macros", version = "0.1.0" }
@@ -64,6 +65,7 @@ metrics = { version = "0.25", default-features = false }
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
 metrics-util = { version = "0.21", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt", "std"] }
 
 # Uploads
 tempfile = { version = "3", default-features = false }
@@ -80,7 +82,9 @@ figment = { version = "0.10", default-features = false, features = ["toml", "env
 jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 uuid = { version = "1", default-features = false, features = ["std", "v4"] }
 sha2 = { version = "0.11", default-features = false }
-rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+diesel = { version = "2.4", default-features = false, features = ["32-column-tables", "sqlite"] }
+diesel_migrations = { version = "2.4", default-features = false, features = ["sqlite"] }
+libsqlite3-sys = { version = "0.40", default-features = false, features = ["bundled"] }
 
 # Async runtime
 tokio = { version = "1", default-features = false }

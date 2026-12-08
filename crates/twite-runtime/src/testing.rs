@@ -58,6 +58,16 @@ pub(crate) async fn send(app: &axum::Router, request: Request) -> Reply {
     }
 }
 
+/// Sends a `GET` request with no body.
+pub(crate) async fn get(app: &axum::Router, path: &str) -> Reply {
+    send(app, request(Method::GET, path, None)).await
+}
+
+/// Sends a `POST` request with a JSON body.
+pub(crate) async fn post(app: &axum::Router, path: &str, json: &str) -> Reply {
+    send(app, request(Method::POST, path, Some(json))).await
+}
+
 /// Sends every request at once, and returns the replies in request order.
 pub(crate) async fn send_all(app: &axum::Router, requests: Vec<Request>) -> Vec<Reply> {
     let mut calls = JoinSet::new();

@@ -141,10 +141,41 @@ impl Error {
         Self::new(ErrorKind::NotFound, message)
     }
 
+    /// Creates a [`MethodNotAllowed`](ErrorKind::MethodNotAllowed) error.
+    #[must_use]
+    pub fn method_not_allowed(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(ErrorKind::MethodNotAllowed, message)
+    }
+
+    /// Creates a [`Conflict`](ErrorKind::Conflict) error.
+    #[must_use]
+    pub fn conflict(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(ErrorKind::Conflict, message)
+    }
+
+    /// Creates a [`PayloadTooLarge`](ErrorKind::PayloadTooLarge) error.
+    #[must_use]
+    pub fn payload_too_large(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(ErrorKind::PayloadTooLarge, message)
+    }
+
+    /// Creates an [`UnsupportedMediaType`](ErrorKind::UnsupportedMediaType)
+    /// error.
+    #[must_use]
+    pub fn unsupported_media_type(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(ErrorKind::UnsupportedMediaType, message)
+    }
+
     /// Creates an [`Unprocessable`](ErrorKind::Unprocessable) error.
     #[must_use]
     pub fn unprocessable(message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(ErrorKind::Unprocessable, message)
+    }
+
+    /// Creates a [`TooManyRequests`](ErrorKind::TooManyRequests) error.
+    #[must_use]
+    pub fn too_many_requests(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(ErrorKind::TooManyRequests, message)
     }
 
     /// Creates an [`Unavailable`](ErrorKind::Unavailable) error.

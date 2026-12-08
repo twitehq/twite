@@ -102,13 +102,14 @@ impl TaskStore for MemoryStore {
     }
 
     fn unfinished(&self) -> StoreFuture<'_, Vec<TaskRecord>> {
-        let unfinished = self
+        let mut unfinished: Vec<TaskRecord> = self
             .lock()
             .tasks
             .values()
             .filter(|record| !record.status.is_finished())
             .cloned()
             .collect();
+        unfinished.sort_by_key(|record| record.created_at);
         ready(unfinished)
     }
 

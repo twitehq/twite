@@ -7,6 +7,7 @@ on:
       - "release"
     paths:
       - "crates/**"
+      - "examples/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "deny.toml"
@@ -17,6 +18,7 @@ on:
       - "release"
     paths:
       - "crates/**"
+      - "examples/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "deny.toml"

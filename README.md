@@ -33,6 +33,11 @@ batching, background tasks, health probes and metrics, built on axum.
 - **Limits per endpoint**: a timeout, a body size limit and a concurrency limit each, overridable from configuration.
 - **Observability**: liveness and readiness probes, Prometheus metrics and structured logs.
 
+## Examples
+
+See [`examples/`](examples) for small services, one feature each:
+`cargo run -p example-hello`.
+
 ## Requirements
 
 - **Rust + Cargo**: 1.99+, Edition 2024

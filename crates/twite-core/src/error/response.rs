@@ -90,8 +90,8 @@ impl IntoResponse for Error {
 /// Converts axum's extractor rejections, keeping axum's status code and
 /// message and the rejection itself as the source.
 macro_rules! from_rejections {
-    ($($rejection:ty),* $(,)?) => {$(
-        #[cfg_attr(docsrs, doc(cfg(feature = "axum")))]
+    ($feature:literal: $($rejection:ty),* $(,)?) => {$(
+        #[cfg_attr(docsrs, doc(cfg(feature = $feature)))]
         impl From<$rejection> for Error {
             fn from(rejection: $rejection) -> Self {
                 Self::new(ErrorKind::from_status(rejection.status()), rejection.body_text())
@@ -102,6 +102,7 @@ macro_rules! from_rejections {
 }
 
 from_rejections!(
+    "axum":
     BytesRejection,
     ExtensionRejection,
     FormRejection,
@@ -111,6 +112,13 @@ from_rejections!(
     RawFormRejection,
     RawPathParamsRejection,
     StringRejection,
+);
+
+#[cfg(feature = "multipart")]
+from_rejections!(
+    "multipart":
+    axum::extract::multipart::MultipartError,
+    axum::extract::multipart::MultipartRejection,
 );
 
 #[cfg(test)]

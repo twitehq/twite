@@ -35,7 +35,7 @@ type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 ///     .merge(Probes::new().routes())
 ///     .config(&config)
 ///     .expect("valid router settings")
-///     .layer(middleware::layers());
+///     .layer(middleware::Layers::new());
 ///
 /// twite_runtime::serve(listener, app).await
 /// # }

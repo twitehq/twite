@@ -15,7 +15,6 @@ publish = { workspace = true }
 
 authors = { workspace = true }
 repository = { workspace = true }
-documentation = { workspace = true }
 
 [package.metadata.docs.rs]
 all-features = true
@@ -26,6 +25,9 @@ default = []
 
 # `IntoResponse` for `Error`, and conversions from axum's extractor rejections
 axum = ["dep:axum", "dep:tracing"]
+
+# conversions from axum's multipart rejections and errors
+multipart = ["axum", "axum/multipart"]
 
 [dependencies]
 serde = { workspace = true }

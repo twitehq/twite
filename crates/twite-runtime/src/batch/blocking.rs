@@ -93,12 +93,12 @@ where
 
     fn call(&mut self, request: Req) -> Self::Future {
         let (done, result) = oneshot::channel();
-        let sent = self.jobs.send((request, done)).is_ok();
+        // A failed send drops `done`, so `result` fails too.
+        self.jobs.send((request, done)).ok();
         Box::pin(async move {
-            match result.await {
-                Ok(result) if sent => result,
-                _ => Err(Error::internal("the blocking thread stopped")),
-            }
+            result
+                .await
+                .unwrap_or_else(|_| Err(Error::internal("the blocking thread stopped")))
         })
     }
 }

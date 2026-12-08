@@ -5,15 +5,33 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 use tower::{Layer, Service};
 use twite_core::{Error, Result};
 
-use super::handle::{Config, Handle, ResponseFuture};
+use super::QUEUE_FULL;
 use super::output::BatchOutput;
+use super::response::{ResponseFuture, stopped};
 use super::schedule::{Adaptive, Schedule, ScheduleExt as _};
+use super::worker::{Item, Shared, Worker};
 
 /// Creates a fresh schedule for each batcher a layer starts.
 type MakeSchedule = Arc<dyn Fn() -> Box<dyn Schedule> + Send + Sync>;
+
+/// Batch and queue size limits.
+#[derive(Debug, Clone, Copy)]
+struct Config {
+    max_batch_size: usize,
+    max_queue: usize,
+}
+
+impl Config {
+    const DEFAULT: Self = Self {
+        max_batch_size: 32,
+        max_queue: 1024,
+    };
+}
 
 /// A service that batches requests to an inner service.
 ///
@@ -25,7 +43,37 @@ type MakeSchedule = Arc<dyn Fn() -> Box<dyn Schedule> + Send + Sync>;
 /// Clones share one batcher, which stops once every clone is dropped, after
 /// running the requests still waiting.
 pub struct Batcher<In, Out> {
-    handle: Handle<In, Out>,
+    /// Sends requests to the worker that owns the inner service.
+    messages: mpsc::UnboundedSender<Item<In, Out>>,
+    shared: Arc<Shared>,
+}
+
+impl<In, Out> Batcher<In, Out>
+where
+    In: Send + 'static,
+    Out: Send + 'static,
+{
+    /// Spawns the worker for `service`.
+    fn spawn<S>(service: S, schedule: Box<dyn Schedule>, config: Config, name: Arc<str>) -> Self
+    where
+        S: Service<Vec<In>> + Send + 'static,
+        S::Response: BatchOutput<Item = Out> + Send + 'static,
+        S::Error: Into<Error> + Send + 'static,
+        S::Future: Send + 'static,
+    {
+        let (messages, receive) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared::new(config.max_queue, name));
+        let worker = Worker::new(
+            receive,
+            service,
+            schedule,
+            config.max_batch_size,
+            Arc::clone(&shared),
+        );
+        tokio::spawn(worker.run());
+
+        Self { messages, shared }
+    }
 }
 
 impl<In, Out> Service<In> for Batcher<In, Out>
@@ -42,21 +90,42 @@ where
     }
 
     fn call(&mut self, input: In) -> Self::Future {
-        self.handle.call(input)
+        if !self.shared.reserve() {
+            return ResponseFuture::failed(self.shared.reject(
+                "queue_full",
+                QUEUE_FULL,
+                "Too many requests are waiting.",
+            ));
+        }
+
+        let (respond, response) = oneshot::channel();
+        let item = Item {
+            input,
+            respond,
+            enqueued: Instant::now(),
+        };
+        if self.messages.send(item).is_err() {
+            self.shared.release(1);
+            return ResponseFuture::failed(stopped());
+        }
+        ResponseFuture::waiting(response)
     }
 }
 
 impl<In, Out> Clone for Batcher<In, Out> {
     fn clone(&self) -> Self {
         Self {
-            handle: self.handle.clone(),
+            messages: self.messages.clone(),
+            shared: Arc::clone(&self.shared),
         }
     }
 }
 
 impl<In, Out> fmt::Debug for Batcher<In, Out> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Batcher").field(&self.handle).finish()
+        f.debug_struct("Batcher")
+            .field("shared", &self.shared)
+            .finish_non_exhaustive()
     }
 }
 
@@ -105,7 +174,7 @@ impl<In, Out> BatchLayer<In, Out> {
         S: Schedule + Clone + Sync,
     {
         Self {
-            schedule: Arc::new(move || Box::new(schedule.clone())),
+            schedule: make_schedule(schedule),
             config: Config::DEFAULT,
             name: Arc::from("batch"),
             types: PhantomData,
@@ -117,7 +186,7 @@ impl<In, Out> BatchLayer<In, Out> {
     where
         S: Schedule + Clone + Sync,
     {
-        self.schedule = Arc::new(move || Box::new(schedule.clone()));
+        self.schedule = make_schedule(schedule);
         self
     }
 
@@ -186,25 +255,18 @@ where
     type Service = Batcher<In, Out>;
 
     fn layer(&self, service: S) -> Self::Service {
-        Batcher {
-            handle: Handle::spawn(
-                service,
-                (self.schedule)(),
-                self.config,
-                Arc::clone(&self.name),
-            ),
-        }
+        Batcher::spawn(
+            service,
+            (self.schedule)(),
+            self.config,
+            Arc::clone(&self.name),
+        )
     }
 }
 
 impl<In, Out> Clone for BatchLayer<In, Out> {
     fn clone(&self) -> Self {
-        Self {
-            schedule: Arc::clone(&self.schedule),
-            config: self.config,
-            name: Arc::clone(&self.name),
-            types: PhantomData,
-        }
+        self.cast()
     }
 }
 
@@ -218,13 +280,21 @@ impl<In, Out> fmt::Debug for BatchLayer<In, Out> {
     }
 }
 
+/// Boxes `schedule`, cloning a fresh one for each batcher.
+fn make_schedule<S>(schedule: S) -> MakeSchedule
+where
+    S: Schedule + Clone + Sync,
+{
+    Arc::new(move || Box::new(schedule.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     // Batching tests. They run on tokio's paused clock, so time advances only
     // when every task waits, and simulated batch durations are exact.
 
     use std::convert::Infallible;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use tokio::task::JoinSet;
@@ -232,14 +302,11 @@ mod tests {
     use tower::{Layer, Service, ServiceExt as _, service_fn};
     use twite_core::{Error, ErrorKind, Result};
 
+    use crate::batch::test_support::{FullOnly, MS, Sizes};
     use crate::batch::{
         Adaptive, BatchLayer, Batcher, Decision, Fixed, LATENCY_EXCEEDED, QUEUE_FULL, QueueView,
         Schedule, ScheduleExt as _, blocking,
     };
-
-    const MS: Duration = Duration::from_millis(1);
-
-    type Sizes = Arc<Mutex<Vec<usize>>>;
 
     fn fixed(max_wait: Duration) -> BatchLayer<u32, u32> {
         BatchLayer::new(Fixed::new(max_wait))
@@ -436,14 +503,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn adaptive_batches_requests_that_arrive_together() {
         let (inner, sizes) = doubler();
-        let batcher: Batcher<u32, u32> = BatchLayer::default().layer(inner);
+        // No warm-up, so the adaptive schedule decides from the first batch.
+        let batcher: Batcher<u32, u32> = BatchLayer::new(Adaptive::default()).layer(inner);
 
         let results = call_all(&batcher, 0..6).await;
 
         assert!(results.iter().all(Result::is_ok));
         let sizes = sizes.lock().unwrap();
         assert_eq!(sizes.iter().sum::<usize>(), 6);
-        assert!(sizes.len() < 6, "{sizes:?}");
+        assert!(sizes.iter().any(|&size| size > 1), "{sizes:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -491,20 +559,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn custom_schedules_decide() {
-        /// Runs only full batches.
-        #[derive(Clone)]
-        struct FullOnly;
-
-        impl Schedule for FullOnly {
-            fn decide(&mut self, queue: &QueueView, _: Instant) -> Decision {
-                if queue.len >= queue.max_batch_size {
-                    Decision::Run(queue.max_batch_size)
-                } else {
-                    Decision::Wait
-                }
-            }
-        }
-
         let (inner, sizes) = doubler();
         let batcher: Batcher<u32, u32> = BatchLayer::new(FullOnly).max_batch_size(3).layer(inner);
 

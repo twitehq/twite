@@ -1,0 +1,23 @@
+# https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package]
+name = "example-models"
+description = "A model loaded in the background, with readiness waiting for it"
+version = "0.0.0"
+rust-version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+publish = { workspace = true }
+
+[[bin]]
+name = "example-models"
+path = "main.rs"
+
+[dependencies]
+twite = { workspace = true }
+
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

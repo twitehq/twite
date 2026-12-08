@@ -1,4 +1,5 @@
-//! Endpoints, what [`Router::route`](crate::Router::route) takes, and their limits.
+//! Endpoints, what [`Router::route`](crate::Router::route) takes, and their
+//! limits.
 //!
 //! An endpoint answers `POST` requests to its path. It is a handler function
 //! taking extractors, or an [`Endpoint`] made from one:
@@ -45,11 +46,13 @@
 //! # Limits
 //!
 //! An endpoint enforces its own limits. Where it sets none, the application's
-//! apply: a 60-second timeout and a 2 MiB body size limit, unless the
-//! configuration's `[server]` section, applied with
-//! [`Router::config`](crate::Router::config), sets others. The
-//! configuration's `[routes."/path"]` sections replace an endpoint's own, so
-//! a deployment can change them without rebuilding:
+//! apply: the outermost router's [`Limits`], set with
+//! [`Router::limits`](crate::Router::limits), or else a 60-second timeout
+//! and a 2 MiB body size limit.
+//!
+//! The configuration takes precedence over the code, so a deployment can
+//! change limits without rebuilding: its `[server]` section over the
+//! application's, and its `[routes."/path"]` sections over an endpoint's:
 //!
 //! ```toml
 //! [routes."/transcribe"]
@@ -61,17 +64,16 @@ mod limits;
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use axum::handler::Handler;
 use axum::routing::{MethodRouter, post};
 
 pub(crate) use self::limits::{
-    Defaults, Limits, RouteTimeout, ServerLimits, apply as limits_layer, body_error,
-    enforce_defaults, is_too_large,
+    Defaults, RouteTimeout, ServerLimits, apply as limits_layer, body_error, enforce_defaults,
+    is_too_large,
 };
-pub use self::limits::{GIB, KIB, MIB};
+pub use self::limits::{GIB, KIB, Limits, MIB};
 
 /// An endpoint with settings: a [`batch`](crate::batch::batch), a
 /// [`task`](crate::task::task), or a limited handler.
@@ -82,6 +84,7 @@ pub use self::limits::{GIB, KIB, MIB};
 /// `K` is the kind of endpoint, whose own settings, such as a batch's
 /// [`max_batch_size`](Self::max_batch_size), are methods of
 /// `Endpoint<K>` too.
+#[derive(Clone)]
 #[must_use]
 pub struct Endpoint<K> {
     pub(crate) kind: K,
@@ -110,14 +113,14 @@ impl<K> Endpoint<K> {
     /// the response starts, so a streamed body may take longer. For a
     /// [task](crate::task), it is how long the task may run.
     pub const fn timeout(mut self, timeout: Duration) -> Self {
-        self.limits.timeout = Some(timeout);
+        self.limits = self.limits.timeout(timeout);
         self
     }
 
     /// Sets the largest request body accepted, in bytes, replacing the
     /// application's.
     pub const fn max_body_size(mut self, bytes: usize) -> Self {
-        self.limits.max_body_size = Some(bytes);
+        self.limits = self.limits.max_body_size(bytes);
         self
     }
 
@@ -131,20 +134,15 @@ impl<K> Endpoint<K> {
     ///
     /// If `max_concurrency` is 0, which would reject every request.
     pub const fn max_concurrency(mut self, max_concurrency: usize) -> Self {
-        let Some(max_concurrency) = NonZeroUsize::new(max_concurrency) else {
-            panic!("at least one request must be allowed at once");
-        };
-        self.limits.max_concurrency = Some(max_concurrency);
+        self.limits = self.limits.max_concurrency(max_concurrency);
         self
     }
-}
 
-impl<K: Clone> Clone for Endpoint<K> {
-    fn clone(&self) -> Self {
-        Self {
-            kind: self.kind.clone(),
-            limits: self.limits,
-        }
+    /// Sets the limits `limits` sets, such as limits shared by several
+    /// endpoints. The ones it leaves unset keep the endpoint's.
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.limits = limits.over(self.limits);
+        self
     }
 }
 
@@ -181,6 +179,11 @@ pub trait EndpointExt: Sized {
     fn max_concurrency(self, max_concurrency: usize) -> Endpoint<Self> {
         Endpoint::new(self).max_concurrency(max_concurrency)
     }
+
+    /// See [`Endpoint::limits`].
+    fn limits(self, limits: Limits) -> Endpoint<Self> {
+        Endpoint::new(self).limits(limits)
+    }
 }
 
 impl<H: Clone + Send + 'static> EndpointExt for H {}
@@ -212,8 +215,8 @@ pub trait IntoEndpoint<M, S>: Sized {
 pub struct EndpointRoutes<S> {
     pub(crate) handler: MethodRouter<S>,
     pub(crate) limits: Limits,
-    /// Routes that come with it, such as a task's, and their paths.
-    pub(crate) extra: Option<(Vec<String>, axum::Router<S>)>,
+    /// Routes that come with it, such as a task's.
+    pub(crate) extra: Option<axum::Router<S>>,
 }
 
 impl<S> EndpointRoutes<S> {

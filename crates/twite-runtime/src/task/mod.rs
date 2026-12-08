@@ -114,7 +114,7 @@ use uuid::Uuid;
 
 pub use self::status::{
     IDEMPOTENCY_KEY_REUSED, TASK_FINISHED, TASK_INTERRUPTED, TASK_NOT_FINISHED, TASK_NOT_FOUND,
-    TASK_NOT_RETRYABLE, TASK_RESULT_TOO_LARGE, TASK_TIMED_OUT, TaskInfo, TaskStatus,
+    TASK_NOT_RETRYABLE, TASK_RESULT_TOO_LARGE, TASK_TIMED_OUT, TaskInfo, TaskStatus, UnknownStatus,
 };
 use self::store::{Idempotency, StoredRequest};
 use self::tasks::Scope;
@@ -125,8 +125,8 @@ use crate::extract::Query;
 /// Where an endpoint's task routes are, under its path.
 const TASKS: &str = "/tasks";
 
-/// The name of the task id in the task routes' paths, unlikely to clash with
-/// the endpoint's own parameters.
+/// The name of the task id's parameter in the task routes' paths. The
+/// handlers read the id by splitting the request's path, not by this name.
 const TASK_ID: &str = "task_id";
 
 /// The longest `Idempotency-Key` accepted.
@@ -145,16 +145,9 @@ pub fn task<E>(endpoint: E) -> Endpoint<Task<E>> {
 
 /// The kind of a task [`Endpoint`]; see [`task`].
 #[must_use]
+#[derive(Clone)]
 pub struct Task<E> {
     endpoint: E,
-}
-
-impl<E: Clone> Clone for Task<E> {
-    fn clone(&self) -> Self {
-        Self {
-            endpoint: self.endpoint.clone(),
-        }
-    }
 }
 
 impl<E> fmt::Debug for Task<E> {
@@ -176,29 +169,22 @@ where
 {
     fn into_routes(self, path: &str) -> EndpointRoutes<S> {
         let inner = self.endpoint.into_routes(path);
-        let mut paths = route_paths(path).to_vec();
         let mut routes = routes(path);
-        if let Some((more, extra)) = inner.extra {
-            paths.extend(more);
+        if let Some(extra) = inner.extra {
             routes = routes.merge(extra);
         }
         EndpointRoutes {
             handler: post(TaskRun(inner.handler)),
             limits: inner.limits,
-            extra: Some((paths, routes)),
+            extra: Some(routes),
         }
     }
 }
 
 /// A task endpoint's handler: accepts tasks, and runs them with the
 /// endpoint's own handler.
+#[derive(Clone)]
 struct TaskRun<S>(MethodRouter<S>);
-
-impl<S> Clone for TaskRun<S> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
 
 /// The [`Handler`] marker of a [`TaskRun`].
 struct TaskRunMarker;
@@ -604,11 +590,11 @@ mod tests {
     }
 
     async fn status(app: &axum::Router, task: &str) -> Value {
-        send(app, Method::GET, task, None).await.body["status"].clone()
+        testing::get(app, task).await.body["status"].clone()
     }
 
     async fn result(app: &axum::Router, task: &str) -> Reply {
-        send(app, Method::GET, &format!("{task}/result"), None).await
+        testing::get(app, &format!("{task}/result")).await
     }
 
     async fn post(app: &axum::Router, task: &str, action: &str) -> Reply {
@@ -649,7 +635,7 @@ mod tests {
     async fn a_task_answers_at_once_and_keeps_its_response() {
         let app = serve(Router::new().route("/shout", task(shout)), Tasks::new());
 
-        let response = send(&app, Method::POST, "/shout", Some("hello")).await;
+        let response = testing::post(&app, "/shout", "hello").await;
         assert_eq!(response.status, StatusCode::ACCEPTED);
         assert_eq!(response.body["status"], "pending");
         assert_eq!(response.headers[RETRY_AFTER], "1");
@@ -658,7 +644,7 @@ mod tests {
         assert_eq!(location(&response), task);
 
         tokio::time::sleep(Duration::from_millis(1)).await;
-        let info = send(&app, Method::GET, &task, None).await;
+        let info = testing::get(&app, &task).await;
         assert_eq!(info.body["status"], "completed");
         assert!(info.headers.get(RETRY_AFTER).is_none());
         assert!(info.body["started_at"].is_string() && info.body["finished_at"].is_string());
@@ -790,7 +776,7 @@ mod tests {
 
         tokio::time::sleep(SLOW * 2).await;
         assert!(!finished.load(Ordering::SeqCst), "the handler kept running");
-        let response = send(&app, Method::GET, &id, None).await;
+        let response = testing::get(&app, &id).await;
         assert_eq!(response.body["code"], TASK_NOT_FOUND);
     }
 
@@ -799,7 +785,7 @@ mod tests {
         let app = serve(Router::new().route("/slow", task(slow)), Tasks::new());
 
         for id in ["not-a-uuid", "6f1c64e8-0b43-4a0b-9b8e-1b2c3d4e5f60"] {
-            let response = send(&app, Method::GET, &format!("/slow/tasks/{id}"), None).await;
+            let response = testing::get(&app, &format!("/slow/tasks/{id}")).await;
             assert_eq!(
                 (response.status, response.body["code"].clone()),
                 (StatusCode::NOT_FOUND, Value::from(TASK_NOT_FOUND))
@@ -910,11 +896,11 @@ mod tests {
         );
 
         let id = submit(&app, "/slow", None).await;
-        let short = send(&app, Method::GET, &format!("{id}?wait=1"), None).await;
+        let short = testing::get(&app, &format!("{id}?wait=1")).await;
         assert_eq!(short.body["status"], "running");
         assert_eq!(short.headers[RETRY_AFTER], "1");
 
-        let long = send(&app, Method::GET, &format!("{id}?wait=3600"), None).await;
+        let long = testing::get(&app, &format!("{id}?wait=3600")).await;
         assert_eq!(long.body["status"], "completed");
 
         let app = serve(
@@ -922,7 +908,7 @@ mod tests {
             Tasks::new().max_wait(SLOW / 2),
         );
         let id = submit(&app, "/slow", None).await;
-        let capped = send(&app, Method::GET, &format!("{id}?wait=3600"), None).await;
+        let capped = testing::get(&app, &format!("{id}?wait=3600")).await;
         assert_eq!(capped.body["status"], "running");
     }
 
@@ -1143,7 +1129,7 @@ mod tests {
         assert_eq!(status(&app, &id).await, "completed");
 
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let response = send(&app, Method::GET, &id, None).await;
+        let response = testing::get(&app, &id).await;
         assert_eq!(response.status, StatusCode::NOT_FOUND);
     }
 
@@ -1154,7 +1140,7 @@ mod tests {
             task(|body: String| async move { body }).max_body_size(4),
         ));
 
-        let response = send(&app, Method::POST, "/echo", Some("too long")).await;
+        let response = testing::post(&app, "/echo", "too long").await;
         assert_eq!(response.status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 

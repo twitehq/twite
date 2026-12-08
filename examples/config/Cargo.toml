@@ -1,0 +1,25 @@
+# https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package]
+name = "example-config"
+description = "Configuration from a file and the environment, with an application section"
+version = "0.0.0"
+rust-version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+publish = { workspace = true }
+
+[[bin]]
+name = "example-config"
+path = "main.rs"
+
+[dependencies]
+twite = { workspace = true }
+
+axum = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true
