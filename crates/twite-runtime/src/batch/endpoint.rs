@@ -593,7 +593,9 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    // Real time: with the clock paused, tokio would skip ahead to the request
+    // timeout while the blocking thread runs.
+    #[tokio::test]
     async fn blocking_batch_functions_run_on_their_own_thread() {
         fn double_blocking(
             State(sizes): State<Sizes>,
