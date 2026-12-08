@@ -9,6 +9,7 @@ members = [
     "./crates/twite-core",
     "./crates/twite-macros",
     "./crates/twite-runtime",
+    "./crates/twite-sqlite",
 ]
 
 [workspace.package]
@@ -44,6 +45,7 @@ twite-config = { path = "./crates/twite-config", version = "0.1.0" }
 twite-core = { path = "./crates/twite-core", version = "0.1.0" }
 twite-macros = { path = "./crates/twite-macros", version = "0.1.0" }
 twite-runtime = { path = "./crates/twite-runtime", version = "0.1.0" }
+twite-sqlite = { path = "./crates/twite-sqlite", version = "0.1.0" }
 
 # Serialization
 serde = { version = "1.0", default-features = false, features = ["std", "derive"] }
@@ -72,7 +74,7 @@ quote = { version = "1", default-features = false, features = ["proc-macro"] }
 syn = { version = "3", default-features = false, features = ["clone-impls", "derive", "full", "parsing", "printing", "proc-macro"] }
 
 # Configuration
-config-rs = { package = "config", version = "0.15", default-features = false, features = ["toml"] }
+figment = { version = "0.10", default-features = false, features = ["toml", "env"] }
 
 # Tasks
 jiff = { version = "1", default-features = false, features = ["std", "serde"] }

@@ -25,15 +25,16 @@ The model serving framework for Rust, built on [axum][tokio-rs/axum].
 
 ## Overview
 
-- **Typed services**: declare a service and its methods; Twite generates the
-  HTTP routes, request parsing and response encoding.
-- **Adaptive batching**: requests to a batchable method are grouped into
-  batches sized to meet a latency target.
+- **Plain axum**: endpoints are async functions taking extractors; anything
+  else axum does merges in, and a router converts back into an
+  `axum::Router`.
+- **Adaptive batching**: requests to a batch endpoint are grouped into batches
+  sized to meet a latency target.
 - **Any model**: bring your own inference code, such as ONNX Runtime through
   `ort` or Candle, for LLMs and non-LLM models alike.
-- **Async tasks**: long-running methods can be submitted as jobs and polled
-  for status and results.
-- **Observability**: health and readiness probes, Prometheus metrics and
+- **Background tasks**: long-running endpoints answer at once, and clients
+  follow, wait for, cancel or retry their tasks.
+- **Observability**: liveness and readiness probes, Prometheus metrics and
   structured logs.
 
 ## Contributing

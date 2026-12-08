@@ -1,5 +1,6 @@
-//! Responses: streams, as Server-Sent Events ([`Sse`]) or newline-delimited
-//! JSON ([`Ndjson`]).
+//! Streamed responses: Server-Sent Events and newline-delimited JSON.
+//!
+//! See [`Sse`](sse::Sse) and [`Ndjson`].
 //!
 //! Both turn a stream of `Result`s into a response, one message per item:
 //!
@@ -7,7 +8,7 @@
 //! use axum::Json;
 //! use futures_util::stream;
 //! use twite_runtime::Router;
-//! use twite_runtime::response::Sse;
+//! use twite_runtime::response::sse::Sse;
 //!
 //! async fn count(Json(to): Json<u32>) -> twite_core::Result<Sse> {
 //!     Sse::new(stream::iter((1..=to).map(Ok::<_, twite_core::Error>))).await
@@ -19,8 +20,8 @@
 //! Creating one waits for the stream's first item, so an error before any
 //! output is an ordinary error response, with its status code. An error
 //! after that ends the stream with an error message, in the same format as
-//! every other [`Error`]: `event: error` for [`Sse`], an `{"error": …}` line
-//! for [`Ndjson`]. Either way the error is logged.
+//! every other [`Error`]: `event: error` for [`Sse`](sse::Sse), an `{"error":
+//! …}` line for [`Ndjson`]. Either way the error is logged.
 //!
 //! A client that disconnects drops the stream, which stops whatever produces
 //! it, such as a model generating tokens.
@@ -37,7 +38,6 @@ use twite_core::{Error, Result};
 
 pub use self::ndjson::Ndjson;
 use self::sse::Event;
-pub use self::sse::Sse;
 
 /// A message, encoded: its data as JSON, and its SSE event name and id.
 pub(super) struct Frame {

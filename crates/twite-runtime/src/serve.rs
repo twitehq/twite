@@ -10,9 +10,10 @@ use tokio::net::TcpListener;
 /// A signal that starts a graceful shutdown.
 type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// Serves an application on a listener until it shuts down: on Ctrl+C or
-/// `SIGTERM`, unless set with
-/// [`with_graceful_shutdown`](Serve::with_graceful_shutdown). Then it stops
+/// Serves an application on a listener until it shuts down.
+///
+/// It shuts down on Ctrl+C or `SIGTERM`, unless set with
+/// [`with_graceful_shutdown`](Serve::with_graceful_shutdown): it stops
 /// accepting connections, and returns once the requests in progress are done.
 ///
 /// `app` is a [`Router`](crate::Router), converted into the whole
@@ -20,17 +21,20 @@ type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 ///
 /// ```no_run
 /// use tokio::net::TcpListener;
-/// use twite_config::Config;
+/// use twite_runtime::config::{Config, ServerConfig};
 /// use twite_runtime::health::Probes;
 /// use twite_runtime::{Router, middleware};
 ///
 /// # async fn run() -> std::io::Result<()> {
 /// let config = Config::load().expect("a valid configuration");
-/// let listener = TcpListener::bind(&config.server.address).await?;
+/// let server: ServerConfig =
+///     config.section("server").expect("valid server settings");
+/// let listener = TcpListener::bind(&server.address).await?;
 /// let app = Router::new()
 ///     .route("/hello", || async { "hello" })
 ///     .merge(Probes::new().routes())
-///     .config(config)
+///     .config(&config)
+///     .expect("valid router settings")
 ///     .layer(middleware::layers());
 ///
 /// twite_runtime::serve(listener, app).await
@@ -44,7 +48,7 @@ pub fn serve(listener: TcpListener, app: impl Into<axum::Router>) -> Serve {
     }
 }
 
-/// An application being served; see [`serve`]. Await it.
+/// An application being served by [`serve`]: await it to run it.
 #[must_use = "an application is served only when awaited"]
 pub struct Serve {
     listener: TcpListener,
@@ -91,8 +95,10 @@ impl fmt::Debug for Serve {
     }
 }
 
-/// Completes on Ctrl+C or, on Unix, `SIGTERM`: the shutdown signal of
-/// [`serve`], for `axum::serve(..).with_graceful_shutdown(..)` too.
+/// Completes on Ctrl+C or, on Unix, `SIGTERM`.
+///
+/// It is the shutdown signal of [`serve`], and works for
+/// `axum::serve(..).with_graceful_shutdown(..)` too.
 pub async fn shutdown_signal() {
     let ctrl_c = async {
         if tokio::signal::ctrl_c().await.is_err() {

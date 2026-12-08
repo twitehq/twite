@@ -15,8 +15,10 @@ use twite_core::{Error, Result};
 use super::sse::Event;
 use super::{Frames, log};
 
-/// A newline-delimited JSON response (`application/x-ndjson`): one JSON value
-/// per line, per item. See the [module documentation](super).
+/// A newline-delimited JSON response: one JSON value per item.
+///
+/// It is sent as `application/x-ndjson`, one value per line. See the [module
+/// documentation](super).
 ///
 /// An error after the first item is a last line `{"error": …}` with the
 /// error, so items should not be objects with a top-level `error` key.

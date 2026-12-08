@@ -1,4 +1,4 @@
-//! Logs, traces and metrics.
+//! Telemetry: request ids, tracing spans and metrics for every request.
 //!
 //! [`TelemetryLayer`] adds all of it to a router:
 //!
@@ -70,8 +70,9 @@ pub const BATCH_SIZE: &str = "twite.batch.size";
 pub const BATCH_QUEUE_DURATION: &str = "twite.batch.queue_duration";
 /// How long batches took to run, in seconds.
 pub const BATCH_DURATION: &str = "twite.batch.duration";
-/// How many requests a batcher rejected, by `reason`: `queue_full` or
-/// `latency_exceeded`.
+/// How many requests a batcher rejected, by `reason`.
+///
+/// The reason is `queue_full` or `latency_exceeded`.
 pub const BATCH_REJECTED: &str = "twite.batch.rejected";
 /// How many tasks are pending or running, by `status`.
 pub const TASK_ACTIVE: &str = "twite.task.active";
@@ -87,9 +88,9 @@ pub const DURATION_BUCKETS: &[f64] = &[
 /// Histogram buckets for batch sizes.
 pub const BATCH_SIZE_BUCKETS: &[f64] = &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0];
 
-/// Gives every metric twite records its unit and description, in the
-/// installed recorder. Call it after installing one; [`Prometheus::install`]
-/// does.
+/// Gives twite's metrics their unit and description in the recorder.
+///
+/// Call it after installing a recorder; [`Prometheus::install`] does.
 pub fn describe() {
     describe_histogram!(
         HTTP_REQUEST_DURATION,
@@ -129,9 +130,10 @@ pub type TraceLayer = tower_http::trace::TraceLayer<
     (),
 >;
 
-/// A layer that runs each request in a `request` span, as described in the
-/// [module documentation](self). Request ids are read from the
-/// `x-request-id` header, so put it inside tower-http's request id layers.
+/// A layer that runs each request in a `request` span.
+///
+/// As described in the [module documentation](self). Request ids are read from
+/// the `x-request-id` header, so put it inside tower-http's request id layers.
 #[must_use]
 pub fn trace_layer() -> TraceLayer {
     tower_http::trace::TraceLayer::new_for_http()
@@ -197,8 +199,10 @@ impl<B> OnResponse<B> for OnRequestEnd {
     }
 }
 
-/// An axum middleware recording [`HTTP_REQUEST_DURATION`] and
-/// [`HTTP_ACTIVE_REQUESTS`]. Use it with `axum::middleware::from_fn`.
+/// An axum middleware recording HTTP request metrics.
+///
+/// It records [`HTTP_REQUEST_DURATION`] and [`HTTP_ACTIVE_REQUESTS`]. Use it
+/// with `axum::middleware::from_fn`.
 pub async fn record_http_metrics(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let route = route(request.extensions().get::<MatchedPath>()).to_owned();
@@ -305,8 +309,9 @@ impl Drop for Decrement {
     }
 }
 
-/// Adds request ids, request spans and HTTP metrics to a router, as the
-/// [module documentation](self) describes:
+/// A layer adding request ids, request spans and HTTP metrics.
+///
+/// As the [module documentation](self) describes:
 ///
 /// ```
 /// use twite_runtime::Router;
@@ -329,7 +334,7 @@ impl TelemetryLayer {
     }
 }
 
-/// The service of a [`TelemetryLayer`].
+/// The service a [`TelemetryLayer`] wraps around a route.
 pub type Telemetry = BoxCloneSyncService<Request, Response, Infallible>;
 
 impl<S, B> Layer<S> for TelemetryLayer
@@ -360,8 +365,9 @@ where
     }
 }
 
-/// A Prometheus recorder for the metrics twite records, with twite's
-/// histogram buckets, and the route that serves them.
+/// A Prometheus recorder for twite's metrics, and the route serving them.
+///
+/// It uses twite's histogram buckets.
 ///
 /// ```no_run
 /// use twite_runtime::Router;

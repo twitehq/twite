@@ -23,7 +23,7 @@
 //! use std::time::Duration;
 //!
 //! use axum::Json;
-//! use twite_runtime::prelude::*;
+//! use twite_runtime::Router;
 //! use twite_runtime::task::{Tasks, task};
 //!
 //! async fn summarize(Json(text): Json<String>) -> Json<String> {
@@ -75,7 +75,7 @@
 //!
 //! A task keeps its request until it completes, without the
 //! [sensitive headers](Tasks::sensitive_headers) such as `Authorization`.
-//! A retry, or a pending task a [`SqliteStore`](store) resumes after a
+//! A retry, or a pending task a durable [store] resumes after a
 //! restart, sends that request through the application again, with its
 //! middleware: a retry adds the sensitive headers of the retry request, so
 //! the client's current credentials apply, and a resumed task runs without
@@ -116,11 +116,7 @@ pub use self::status::{
     IDEMPOTENCY_KEY_REUSED, TASK_FINISHED, TASK_INTERRUPTED, TASK_NOT_FINISHED, TASK_NOT_FOUND,
     TASK_NOT_RETRYABLE, TASK_RESULT_TOO_LARGE, TASK_TIMED_OUT, TaskInfo, TaskStatus,
 };
-#[cfg(feature = "sqlite")]
-#[cfg_attr(docsrs, doc(cfg(feature = "sqlite")))]
-pub use self::store::SqliteStore;
 use self::store::{Idempotency, StoredRequest};
-pub use self::store::{MemoryStore, TaskStore};
 use self::tasks::Scope;
 pub use self::tasks::Tasks;
 use crate::endpoint::{self, Endpoint, EndpointRoutes, IntoEndpoint, RouteTimeout};
@@ -136,8 +132,9 @@ const TASK_ID: &str = "task_id";
 /// The longest `Idempotency-Key` accepted.
 const MAX_IDEMPOTENCY_KEY: usize = 255;
 
-/// Turns an endpoint into a task: requests are accepted at once and run in
-/// the background. See the [module documentation](self).
+/// Turns an endpoint into a task, which runs in the background.
+///
+/// Requests are accepted at once. See the [module documentation](self).
 ///
 /// `endpoint` is any endpoint, including a [`batch`](crate::batch::batch):
 /// `task(batch(embed))` runs batched work as tasks. Its limits become the
@@ -867,7 +864,8 @@ mod tests {
         // The application's own timeout only covers accepting the task.
         let app = axum::Router::from(
             router
-                .config(testing::server("timeout = 1"))
+                .config(&testing::server("timeout = 1"))
+                .unwrap()
                 .tasks(Tasks::new().timeout(SLOW / 4)),
         );
 
@@ -1212,34 +1210,5 @@ mod tests {
         );
         assert_eq!(super::prefer_wait(&headers("respond-async")), None);
         assert_eq!(super::prefer_wait(&headers("wait=soon")), None);
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn sqlite_tasks_resume_after_a_restart() {
-        use super::SqliteStore;
-
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("tasks.db");
-        let router = || Router::new().route("/shout", task(shout));
-
-        // A server that stops before running anything.
-        let before = Tasks::new()
-            .store(SqliteStore::open(&path).unwrap())
-            .max_running(1);
-        let blocker = before.clone();
-        let app = serve(router().route("/slow", task(slow)), before);
-        submit(&app, "/slow", None).await;
-        let pending = submit(&app, "/shout", Some("persisted")).await;
-        blocker.stop();
-        drop(app);
-
-        let app = serve(
-            router(),
-            Tasks::new().store(SqliteStore::open(&path).unwrap()),
-        );
-        let info = send(&app, Method::GET, &format!("{pending}?wait=10"), None).await;
-        assert_eq!(info.body["status"], "completed");
-        assert_eq!(result(&app, &pending).await.body, "PERSISTED");
     }
 }

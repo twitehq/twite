@@ -1,13 +1,16 @@
-//! Multipart forms (`multipart/form-data`): files and other fields in one
-//! request.
+//! Multipart forms: files and other fields in one request.
+//!
+//! Forms are sent as `multipart/form-data`.
 //!
 //! [`Multipart<T>`](Multipart) reads a form into a type that implements
 //! [`FromMultipart`], usually derived:
 //!
 //! ```
 //! use serde::Deserialize;
-//! use twite_runtime::extract::multipart::{File, FromMultipart, TempFile};
-//! use twite_runtime::extract::{Json, Multipart};
+//! use twite_runtime::extract::Json;
+//! use twite_runtime::extract::multipart::{
+//!     File, FromMultipart, Multipart, TempFile,
+//! };
 //!
 //! #[derive(Deserialize)]
 //! struct Options {
@@ -101,8 +104,9 @@ pub const DUPLICATE_FIELD: &str = "duplicate_field";
 /// The code of errors for a field the form does not expect.
 pub const UNKNOWN_FIELD: &str = "unknown_field";
 
-/// A `multipart/form-data` request body, read into a [`FromMultipart`] type;
-/// see the [module documentation](self).
+/// A `multipart/form-data` body, read into a [`FromMultipart`] type.
+///
+/// See the [module documentation](self).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Multipart<T>(pub T);
 
@@ -144,8 +148,9 @@ pub trait FromMultipart: Sized + Send {
     fn from_multipart(fields: Fields) -> impl Future<Output = Result<Self>> + Send;
 }
 
-/// The parts of a multipart form, in the order they were sent, to read by
-/// hand: `Multipart<Fields>`.
+/// The parts of a multipart form, read by hand with `Multipart<Fields>`.
+///
+/// They come in the order they were sent.
 pub struct Fields {
     inner: axum::extract::Multipart,
 }

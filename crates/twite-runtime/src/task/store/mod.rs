@@ -1,13 +1,12 @@
-//! Where tasks are kept: a [`TaskStore`], in memory with [`MemoryStore`], or
-//! in SQLite with `SqliteStore` and the `sqlite` feature.
+//! Where tasks are kept: a [`TaskStore`], such as the [`MemoryStore`].
+//!
+//! Stores of other crates keep them elsewhere, such as `twite-sqlite`'s.
 //!
 //! A store keeps [`TaskRecord`]s: plain data, so a store can write them
 //! anywhere. [`Tasks`](super::Tasks) decides what happens to a task; a store
 //! only keeps its record and changes it atomically.
 
 mod memory;
-#[cfg(feature = "sqlite")]
-mod sqlite;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -21,15 +20,12 @@ use twite_core::Result;
 use uuid::Uuid;
 
 pub use self::memory::MemoryStore;
-#[cfg(feature = "sqlite")]
-#[cfg_attr(docsrs, doc(cfg(feature = "sqlite")))]
-pub use self::sqlite::SqliteStore;
 use super::status::{TaskInfo, TaskStatus};
 
 /// The future a [`TaskStore`] method returns.
 pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
-/// Keeps the records of tasks.
+/// Keeps the records of tasks: in memory, in a database, or elsewhere.
 ///
 /// Each method changes the store atomically: [`Tasks`](super::Tasks) relies
 /// on [`update`](Self::update) to settle races, such as a task finishing as
@@ -97,7 +93,7 @@ impl<T: TaskStore + ?Sized> TaskStore for std::sync::Arc<T> {
     }
 }
 
-/// What [`TaskStore::insert`] did.
+/// What [`TaskStore::insert`] did: added the task, or found its key.
 #[derive(Debug)]
 pub enum Inserted {
     /// The task was added.
@@ -106,7 +102,7 @@ pub enum Inserted {
     Existing(Box<TaskRecord>),
 }
 
-/// A task, as a [`TaskStore`] keeps it.
+/// A task as a [`TaskStore`] keeps it: its status, request and result.
 #[derive(Debug, Clone)]
 pub struct TaskRecord {
     /// The task's id.
@@ -178,7 +174,9 @@ pub struct Idempotency {
     pub fingerprint: [u8; 32],
 }
 
-/// A request, kept to run its task: its method, URI, the headers not
+/// A task's request, kept to run it again.
+///
+/// Its method, URI, the headers not
 /// [sensitive](super::Tasks::sensitive_headers), and its body.
 #[derive(Debug, Clone)]
 pub struct StoredRequest {
@@ -253,9 +251,13 @@ impl TaskUpdate {
     }
 }
 
-/// Tests every store passes.
-#[cfg(test)]
-pub(crate) mod conformance {
+/// Tests every [`TaskStore`] passes, to run on a new, empty store.
+///
+/// [`run`](conformance::run) them. With the `test-util` feature, they test
+/// the stores of other crates.
+#[cfg(any(test, feature = "test-util"))]
+#[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
+pub mod conformance {
     use axum::body::Bytes;
     use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
     use jiff::Timestamp;
@@ -271,7 +273,8 @@ pub(crate) mod conformance {
     }
 
     /// A pending task with a request and no idempotency key.
-    pub(crate) fn pending(route: &str) -> TaskRecord {
+    #[must_use]
+    pub fn pending(route: &str) -> TaskRecord {
         record(route, None)
     }
 
@@ -317,7 +320,12 @@ pub(crate) mod conformance {
         }
     }
 
-    pub(crate) async fn run(store: &dyn TaskStore) {
+    /// Runs the tests on `store`, which must be empty.
+    ///
+    /// # Panics
+    ///
+    /// If the store fails a test.
+    pub async fn run(store: &dyn TaskStore) {
         // Inserting, and reading with and without bodies.
         let first = record("/echo", Some("key"));
         assert!(matches!(

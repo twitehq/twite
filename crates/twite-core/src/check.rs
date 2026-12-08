@@ -8,7 +8,8 @@
 
 use std::fmt;
 
-/// Something a service's health probes watch, such as a model being loaded.
+/// Something the health probes watch, such as a model being loaded.
+///
 /// See the [module documentation](self).
 ///
 /// `status` is called on every probe, so it should be cheap: a check that
@@ -22,7 +23,7 @@ pub trait Check: Send + Sync {
     fn status(&self) -> CheckStatus;
 }
 
-/// Where a [`Check`] is.
+/// Where a [`Check`] is: starting, up, or failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CheckStatus {
     /// It is starting, such as a model still loading: not ready, but alive.
@@ -86,7 +87,7 @@ where
     }
 }
 
-/// A check made with [`from_fn`].
+/// A check made with [`from_fn`], from a name and a status function.
 #[derive(Clone)]
 pub struct FromFn<F> {
     name: String,

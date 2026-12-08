@@ -18,6 +18,8 @@ model libraries such as burn, Candle or ONNX Runtime:
 
 - `Error`, `ErrorKind` and `Result`: an error that can be sent to a client,
   as JSON with a kind, a machine-readable code and a message.
+- `check::Check` and `check::CheckStatus`: something the health probes watch,
+  such as a model being loaded, which an integration can implement.
 
 By default it depends on `serde` only. The `axum` feature, which `twite`
 enables, adds `IntoResponse` for `Error` and conversions from axum's extractor

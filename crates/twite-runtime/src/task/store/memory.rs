@@ -9,8 +9,9 @@ use uuid::Uuid;
 use super::{Inserted, StoreFuture, TaskRecord, TaskStore, TaskUpdate};
 use crate::task::TaskStatus;
 
-/// Keeps tasks in memory: they are lost when the process stops. The default
-/// store of [`Tasks`](crate::task::Tasks).
+/// Keeps tasks in memory: the default store of [`Tasks`](crate::task::Tasks).
+///
+/// Tasks are lost when the process stops.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     records: Mutex<Records>,

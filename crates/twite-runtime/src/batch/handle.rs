@@ -120,8 +120,9 @@ impl<In, Out> fmt::Debug for Handle<In, Out> {
     }
 }
 
-/// The future of a call to a [`Batcher`](super::Batcher): the output for one
-/// input, once its batch has run.
+/// The future of a call to a [`Batcher`](super::Batcher).
+///
+/// It gives the output for one input, once its batch has run.
 #[must_use = "futures do nothing unless polled"]
 pub struct ResponseFuture<Out> {
     state: State<Out>,

@@ -11,13 +11,13 @@ use axum::response::IntoResponse;
 use axum::routing::Route;
 use tokio::sync::Semaphore;
 use tower::{Layer, Service, ServiceExt as _};
-use twite_config::{Config, ServerConfig};
 
+use crate::config::{Config, ConfigError, RouterConfig, ServerConfig};
 use crate::endpoint::{self, Defaults, EndpointRoutes, IntoEndpoint, ServerLimits};
 use crate::handler;
 use crate::task::Tasks;
 
-/// The endpoints of a twite service.
+/// The endpoints of a twite service, and the application they make.
 ///
 /// An endpoint is a path and a handler that answers `POST` requests to it:
 /// an `async fn` taking extractors, or a [`batch`](crate::batch::batch) or
@@ -100,7 +100,7 @@ pub struct Router<S = ()> {
 #[derive(Clone, Default)]
 pub(crate) struct AppSettings {
     pub(crate) tasks: Option<Tasks>,
-    pub(crate) config: Option<Arc<Config>>,
+    pub(crate) config: Option<Arc<RouterConfig>>,
 }
 
 impl AppSettings {
@@ -134,15 +134,19 @@ where
 
     /// Applies a [`Config`]'s `[server]` limits, which replace the defaults
     /// of 60 seconds and 2 MiB and set a concurrency limit, and its
-    /// `[routes]` and `[batch]` settings, which override the ones in code. Its
-    /// `[tasks]` settings are for [`Tasks::from_config`]. An application
-    /// setting: see [`merge`](Self::merge).
+    /// `[routes]` and `[batch]` settings, which override the ones in code; see
+    /// [`config`](crate::config). An application setting: see
+    /// [`merge`](Self::merge).
     ///
     /// Converting the router panics if `[routes]` names a path that has no
     /// endpoint.
-    pub fn config(mut self, config: Config) -> Self {
-        self.app.config = Some(Arc::new(config));
-        self
+    ///
+    /// # Errors
+    ///
+    /// If one of the sections is invalid.
+    pub fn config(mut self, config: &Config) -> Result<Self, ConfigError> {
+        self.app.config = Some(Arc::new(RouterConfig::read(config)?));
+        Ok(self)
     }
 
     /// Adds an endpoint, a handler function or an
@@ -684,7 +688,7 @@ mod tests {
             assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
             assert_eq!(body["kind"], "timeout");
 
-            let app = axum::Router::from(routes().config(server("timeout = \"1s\"")));
+            let app = axum::Router::from(routes().config(&server("timeout = \"1s\"")).unwrap());
             let started = tokio::time::Instant::now();
             assert_eq!(call(&app, "/slow").await.0, StatusCode::GATEWAY_TIMEOUT);
             assert_eq!(started.elapsed(), Duration::from_secs(1));
@@ -711,7 +715,8 @@ mod tests {
                 .route("/hello", || async { "hello" })
                 .with_state(Arc::clone(&release))
                 .merge(Probes::new().routes())
-                .config(server("max_concurrency = 1"));
+                .config(&server("max_concurrency = 1"))
+                .unwrap();
             let app = axum::Router::from(busy);
 
             let first = tokio::spawn({
@@ -740,7 +745,8 @@ mod tests {
             let small = axum::Router::from(
                 Router::new()
                     .route("/echo", echo)
-                    .config(server("max_body_size = 64")),
+                    .config(&server("max_body_size = 64"))
+                    .unwrap(),
             );
             let reply = send(&small, request(Method::POST, "/echo", Some(&body))).await;
             assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);

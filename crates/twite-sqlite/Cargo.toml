@@ -1,0 +1,46 @@
+# https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package]
+name = "twite-sqlite"
+description = "A SQLite task store for the Twite model serving framework, so tasks survive restarts"
+readme = "./README.md"
+keywords = ["inference", "serving", "sqlite", "machine-learning", "framework"]
+categories = ["database", "science"]
+
+version = { workspace = true }
+rust-version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+publish = { workspace = true }
+
+authors = { workspace = true }
+repository = { workspace = true }
+documentation = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+# Internal crates
+twite-config = { workspace = true }
+twite-core = { workspace = true }
+twite-runtime = { workspace = true }
+
+axum = { workspace = true }
+jiff = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+uuid = { workspace = true }
+
+[dev-dependencies]
+twite-runtime = { workspace = true, features = ["test-util"] }
+
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

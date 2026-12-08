@@ -23,8 +23,8 @@ pub(crate) struct Reply {
 }
 
 /// A configuration with `[server]` settings, such as `timeout = "1s"`.
-pub(crate) fn server(settings: &str) -> twite_config::Config {
-    twite_config::Config::from_toml(&format!("[server]\n{settings}")).unwrap()
+pub(crate) fn server(settings: &str) -> crate::config::Config {
+    crate::config::Config::from_toml(&format!("[server]\n{settings}")).unwrap()
 }
 
 /// A request with no body, or with a JSON body.

@@ -7,8 +7,9 @@ mod multipart;
 use proc_macro::TokenStream;
 use syn::{DeriveInput, parse_macro_input};
 
-/// Derives `FromMultipart`, to read a struct from a multipart form with
-/// `Multipart<T>`.
+/// Derives `FromMultipart`, to read a struct from a multipart form.
+///
+/// Read it with `Multipart<T>`.
 ///
 /// ```ignore
 /// #[derive(FromMultipart)]

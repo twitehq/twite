@@ -14,7 +14,8 @@
 [docs-url]: http://docs.rs/twite-config
 
 Configuration for Twite: a service's settings, from a TOML file and `TWITE_`
-environment variables.
+environment variables, as a document each component reads its own section
+of.
 
 > **Early development.** Public APIs will change without notice between
 > releases.

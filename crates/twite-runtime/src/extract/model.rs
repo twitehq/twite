@@ -1,58 +1,4 @@
-//! [`Model`] and [`ModelHandle`]: models in the application's state.
-//!
-//! A model lives in the state as a [`ModelHandle`], so a handler reaches it
-//! with [`Model`] instead of [`State`](axum::extract::State). The state can be
-//! the handle itself, or, for several models or other data, a struct deriving
-//! axum's `FromRef`:
-//!
-//! ```
-//! use axum::extract::FromRef;
-//! use twite_runtime::Router;
-//! use twite_runtime::extract::{Model, ModelHandle};
-//!
-//! struct Embedder;
-//! struct Reranker;
-//!
-//! #[derive(Clone, FromRef)]
-//! struct App {
-//!     embedder: ModelHandle<Embedder>,
-//!     reranker: ModelHandle<Reranker>,
-//! }
-//!
-//! async fn embed(embedder: Model<Embedder>) -> &'static str {
-//!     let _: &Embedder = &embedder;
-//!     "embedded"
-//! }
-//!
-//! let app: Router = Router::new().route("/embed", embed).with_state(App {
-//!     embedder: ModelHandle::new(Embedder),
-//!     reranker: ModelHandle::new(Reranker),
-//! });
-//! ```
-//!
-//! A handler asking for a model the state does not hold does not compile:
-//!
-//! ```compile_fail,E0277
-//! use twite_runtime::Router;
-//! use twite_runtime::extract::{Model, ModelHandle};
-//!
-//! struct Embedder;
-//! struct Reranker;
-//!
-//! async fn rerank(_: Model<Reranker>) {}
-//!
-//! let app: Router = Router::new()
-//!     .route("/rerank", rerank)
-//!     .with_state(ModelHandle::new(Embedder));
-//! ```
-//!
-//! A handle is a [`Check`]: give it to [`Probes`](crate::health::Probes)
-//! for `/readyz` to wait for the model, and for `/livez` to fail if it fails
-//! to load.
-//!
-//! A model can be loaded while the server starts, with
-//! [`ModelHandle::load`] or [`ModelHandle::load_blocking`]: requests that need
-//! it answer that it is loading until then, or that it failed.
+//! [`Model`] and [`ModelHandle`].
 
 use std::any::type_name;
 use std::fmt;
@@ -72,7 +18,8 @@ pub const MODEL_LOADING: &str = "model_loading";
 /// The code of errors for requests to a model that failed to load.
 pub const MODEL_FAILED: &str = "model_failed";
 
-/// A model in the application's state: loaded, loading, or failed to load.
+/// A model in the application's state: loaded, loading, or failed.
+///
 /// Clones share the model.
 ///
 /// [`load`](Self::load) and [`load_blocking`](Self::load_blocking) start
@@ -261,8 +208,9 @@ impl<M> fmt::Debug for ModelHandle<M> {
     }
 }
 
-/// Extracts a loaded model from the application's state, where it is a
-/// [`ModelHandle<M>`]. It dereferences to `M`.
+/// Extracts a loaded model from the application's state.
+///
+/// The state holds it as a [`ModelHandle<M>`]. It dereferences to `M`.
 ///
 /// It compiles only if the state holds a `ModelHandle<M>`, through axum's
 /// `FromRef`. While the model is still loading, the request gets an

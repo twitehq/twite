@@ -6,34 +6,36 @@ use serde::{Deserialize, Serialize};
 /// The code of errors for task ids that do not exist, or have expired.
 pub const TASK_NOT_FOUND: &str = "task_not_found";
 
-/// The code of errors for results asked for before the task has finished,
-/// and for retrying a task that has not finished.
+/// The code of errors for tasks that have not finished yet.
+///
+/// For asking for their result, and for retrying them.
 pub const TASK_NOT_FINISHED: &str = "task_not_finished";
 
-/// The code of errors for results of cancelled tasks, and for cancelling a
-/// task that has already finished.
+/// The code of errors for tasks that were cancelled or have finished.
+///
+/// For the result of a cancelled task, and for cancelling a task that has
+/// already finished.
 pub const TASK_FINISHED: &str = "task_finished";
 
-/// The code of errors for retrying a task that completed, or whose request
-/// is no longer kept.
+/// The code of errors for retrying a task that cannot be retried.
+///
+/// A task cannot be retried once it completed, or once its request is no longer
+/// kept.
 pub const TASK_NOT_RETRYABLE: &str = "task_not_retryable";
 
-/// The code of the error kept for tasks the server stopped before they
-/// finished.
+/// The code of the error kept for tasks the server stopped.
 pub const TASK_INTERRUPTED: &str = "task_interrupted";
 
 /// The code of the error kept for tasks that ran out of time.
 pub const TASK_TIMED_OUT: &str = "task_timed_out";
 
-/// The code of the error kept for tasks whose response is larger than the
-/// tasks keep.
+/// The code of the error kept for tasks with too large a response.
 pub const TASK_RESULT_TOO_LARGE: &str = "task_result_too_large";
 
-/// The code of errors for an `Idempotency-Key` already used for a different
-/// request.
+/// The code of errors for an `Idempotency-Key` used for another request.
 pub const IDEMPOTENCY_KEY_REUSED: &str = "idempotency_key_reused";
 
-/// Where a task is in its life.
+/// Where a task is in its life: pending, running, or finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]

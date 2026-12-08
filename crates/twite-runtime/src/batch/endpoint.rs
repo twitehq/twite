@@ -13,7 +13,6 @@ use axum::handler::Handler;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use tower::{Layer as _, Service as _};
-use twite_config::Config;
 use twite_core::Error;
 
 use super::blocking::blocking;
@@ -21,6 +20,7 @@ use super::items::Batch;
 use super::layer::{BatchLayer, Batcher};
 use super::output::BatchOutput;
 use super::schedule::{Adaptive, Fixed, Schedule, ScheduleExt as _, WarmUp};
+use crate::config::RouterConfig;
 use crate::endpoint::{Endpoint, EndpointRoutes, IntoEndpoint};
 use crate::extract::{Model, ModelHandle};
 
@@ -87,8 +87,10 @@ pub fn batch<F, T>(function: F) -> Endpoint<Batched<F, T>> {
     })
 }
 
-/// Like [`batch`], for a blocking batch function, such as one that calls
-/// into ONNX Runtime or burn. Its batches run on a thread of their own.
+/// Like [`batch`], for a blocking batch function.
+///
+/// Such as one that calls into ONNX Runtime or burn. Its batches run on a
+/// thread of their own.
 pub fn batch_blocking<F, T>(function: F) -> Endpoint<Batched<BlockingFn<F>, T>> {
     batch(BlockingFn(function))
 }
@@ -234,7 +236,7 @@ where
         Box::pin(async move {
             let route =
                 crate::telemetry::route(request.extensions().get::<MatchedPath>()).to_owned();
-            let config = request.extensions().get::<Arc<Config>>().cloned();
+            let config = request.extensions().get::<Arc<RouterConfig>>().cloned();
             let input = match F::Input::from_request(request, &state).await {
                 Ok(input) => input,
                 Err(rejection) => return rejection.into_response(),
@@ -255,7 +257,7 @@ impl<F, T> Batched<F, T> {
         &self,
         state: &S,
         route: &str,
-        config: Option<&Config>,
+        config: Option<&RouterConfig>,
     ) -> Batcher<F::Input, F::Output>
     where
         F: BatchFn<T, S>,
@@ -275,12 +277,12 @@ impl<F, T> Batched<F, T> {
 
 impl<F, T> Batched<F, T> {
     /// Applies the configuration for `route` over the settings from code;
-    /// see [`BatchConfig`](twite_config::BatchConfig).
+    /// see [`BatchConfig`](crate::config::BatchConfig).
     fn configure<In, Out>(
         &self,
         mut layer: BatchLayer<In, Out>,
         route: &str,
-        config: Option<&Config>,
+        config: Option<&RouterConfig>,
     ) -> BatchLayer<In, Out> {
         let Some(config) = config else {
             return layer;
@@ -308,9 +310,10 @@ impl<F, T> Batched<F, T> {
     }
 }
 
-/// A function that runs a batch: an `async fn` taking a [`Batch`], optionally
-/// after a [`State`] or a [`Model`], or the same as a blocking `fn` in a
-/// [`BlockingFn`].
+/// A function that runs a batch, as [`batch`] and [`batch_blocking`] take.
+///
+/// It is an `async fn` taking a [`Batch`], optionally after a [`State`] or a
+/// [`Model`], or the same as a blocking `fn` in a [`BlockingFn`].
 ///
 /// `T` tells apart the shapes of function it is implemented for; it is
 /// inferred.
@@ -462,11 +465,11 @@ mod tests {
     use axum::http::{Method, StatusCode};
     use serde_json::Value;
     use tokio::time::Instant;
-    use twite_config::Config;
     use twite_core::{Error, Result};
 
     use crate::Router;
     use crate::batch::{Batch, Decision, Fixed, QueueView, Schedule, batch, batch_blocking};
+    use crate::config::Config;
     use crate::testing::{self, request};
 
     const MS: Duration = Duration::from_millis(1);
@@ -627,8 +630,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn batch_functions_take_a_model() {
-        use crate::extract::model::MODEL_LOADING;
-        use crate::extract::{Model, ModelHandle};
+        use crate::extract::{MODEL_LOADING, Model, ModelHandle};
 
         struct Factor(u32);
 
@@ -705,7 +707,8 @@ mod tests {
             Router::new()
                 .route("/b", endpoint)
                 .with_state(Arc::clone(&sizes))
-                .config(Config::from_toml(config).unwrap()),
+                .config(&Config::from_toml(config).unwrap())
+                .unwrap(),
         );
 
         let requests = (0..count)

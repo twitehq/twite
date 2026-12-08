@@ -33,14 +33,14 @@ multipart = ["twite-runtime/multipart"]
 # `#[derive(FromMultipart)]`
 macros = ["twite-runtime/macros"]
 
-# `task::SqliteStore`, which keeps tasks in SQLite across restarts
-sqlite = ["twite-runtime/sqlite"]
+# `twite::sqlite`, a SQLite task store, so tasks survive restarts
+sqlite = ["dep:twite-sqlite"]
 
 [dependencies]
 # Internal crates
-twite-config = { workspace = true }
 twite-core = { workspace = true, features = ["axum"] }
 twite-runtime = { workspace = true, features = [] }
+twite-sqlite = { workspace = true, optional = true }
 
 [lints]
 workspace = true

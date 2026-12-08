@@ -5,5 +5,4 @@
 pub mod check;
 mod error;
 
-pub use crate::check::Check;
 pub use crate::error::{Error, ErrorKind, Result};

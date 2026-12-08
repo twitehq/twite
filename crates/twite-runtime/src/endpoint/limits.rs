@@ -13,9 +13,9 @@ use axum::routing::MethodRouter;
 use http_body_util::LengthLimitError;
 use tokio::sync::Semaphore;
 use tower::{Layer as _, ServiceExt as _};
-use twite_config::{Config, RouteConfig};
 use twite_core::{Error, ErrorKind};
 
+use crate::config::{RouteConfig, RouterConfig};
 use crate::middleware;
 
 /// A kibibyte, 1024 bytes, for sizes such as `512 * KIB`.
@@ -104,7 +104,7 @@ async fn enforce(
 ) -> Response {
     let configured = request
         .extensions()
-        .get::<Arc<Config>>()
+        .get::<Arc<RouterConfig>>()
         .zip(request.extensions().get::<MatchedPath>())
         .and_then(|(config, route)| config.routes.get(route.as_str()));
     let limits = match configured {
@@ -236,9 +236,9 @@ mod tests {
     use axum::extract::State;
     use axum::http::{Method, StatusCode};
     use tokio::sync::Notify;
-    use twite_config::Config;
 
     use crate::Router;
+    use crate::config::Config;
     use crate::endpoint::{EndpointExt as _, IntoEndpoint, KIB};
     use crate::testing::{Reply, request, send, server};
 
@@ -273,7 +273,8 @@ mod tests {
         let app = axum::Router::from(
             Router::new()
                 .route("/slow", slow.timeout(SLOW / 2))
-                .config(server("timeout = 180")),
+                .config(&server("timeout = 180"))
+                .unwrap(),
         );
         let reply = post(&app, "/slow", "").await;
         assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
@@ -283,7 +284,9 @@ mod tests {
     #[tokio::test]
     async fn an_endpoint_replaces_the_servers_body_size_limit() {
         let app = axum::Router::from(
-            routes(echo.max_body_size(128)).config(server("max_body_size = 16")),
+            routes(echo.max_body_size(128))
+                .config(&server("max_body_size = 16"))
+                .unwrap(),
         );
         let body = "a".repeat(100);
 
@@ -315,7 +318,7 @@ mod tests {
                     .max_body_size(4),
             )
             .route("/task", task(echo).max_body_size(4));
-        let app = axum::Router::from(router.config(server("max_body_size = 16")));
+        let app = axum::Router::from(router.config(&server("max_body_size = 16")).unwrap());
         let body = "a".repeat(100);
 
         assert_eq!(post(&app, "/echo", &body).await.status, StatusCode::OK);
@@ -371,7 +374,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let app = axum::Router::from(routes(echo.max_body_size(8)).config(config));
+        let app = axum::Router::from(routes(echo.max_body_size(8)).config(&config).unwrap());
 
         let reply = post(&app, "/echo", &"a".repeat(512)).await;
         assert_eq!(reply.status, StatusCode::OK);
@@ -387,7 +390,8 @@ mod tests {
         let app = axum::Router::from(
             Router::new()
                 .nest("/api", api)
-                .config(server("max_body_size = 16")),
+                .config(&server("max_body_size = 16"))
+                .unwrap(),
         );
         let body = "a".repeat(100);
 
@@ -412,7 +416,7 @@ mod tests {
     #[should_panic(expected = "[routes] names paths that have no endpoint: [\"/echoo\"]")]
     fn configured_routes_with_no_endpoint_panic() {
         let config = Config::from_toml("[routes.\"/echoo\"]\ntimeout = \"1s\"").unwrap();
-        let _ = axum::Router::from(routes(echo).config(config));
+        let _ = axum::Router::from(routes(echo).config(&config).unwrap());
     }
 
     #[test]
@@ -420,7 +424,7 @@ mod tests {
         let admin: axum::Router =
             axum::Router::new().route("/version", axum::routing::get(|| async { "1.0" }));
         let config = Config::from_toml("[routes.\"/version\"]\ntimeout = \"1s\"").unwrap();
-        let _ = axum::Router::from(routes(echo).merge(admin).config(config));
+        let _ = axum::Router::from(routes(echo).merge(admin).config(&config).unwrap());
     }
 
     #[tokio::test(start_paused = true)]
@@ -456,7 +460,12 @@ mod tests {
                 "done"
             }),
         );
-        let app = axum::Router::from(routes(echo).merge(admin).config(server("timeout = 45")));
+        let app = axum::Router::from(
+            routes(echo)
+                .merge(admin)
+                .config(&server("timeout = 45"))
+                .unwrap(),
+        );
 
         let reply = send(&app, request(Method::GET, "/admin", None)).await;
         assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);

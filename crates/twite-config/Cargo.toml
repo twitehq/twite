@@ -22,9 +22,12 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-config-rs = { workspace = true }
+figment = { workspace = true }
 jiff = { workspace = true }
 serde = { workspace = true }
+
+[dev-dependencies]
+figment = { workspace = true, features = ["test"] }
 
 [lints]
 workspace = true

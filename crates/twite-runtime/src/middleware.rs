@@ -1,5 +1,4 @@
-//! Middleware: the usual [`layers`] of an application, and turning failures
-//! in middleware into an [`Error`].
+//! Middleware: the usual [`layers`], and middleware failures as errors.
 //!
 //! ```
 //! use twite_runtime::{Router, middleware};
@@ -91,8 +90,10 @@ pub(crate) fn overloaded() -> Error {
     Error::overloaded("The service is overloaded.")
 }
 
-/// The usual layers of an application: [`TelemetryLayer`] around
-/// [`catch_panic`], so that panics are traced and counted.
+/// The usual layers of an application: telemetry and a panic handler.
+///
+/// [`TelemetryLayer`] wraps [`catch_panic`], so that panics are traced and
+/// counted.
 #[must_use]
 pub fn layers() -> Layers {
     ServiceBuilder::new()
@@ -101,25 +102,29 @@ pub fn layers() -> Layers {
         .into_inner()
 }
 
-/// The layers [`layers`] returns.
+/// The layers [`layers`] returns: telemetry around a panic handler.
 pub type Layers = Stack<CatchPanicLayer, Stack<TelemetryLayer, Identity>>;
 
-/// A layer that answers a panic in a handler with an
-/// [`Internal`](twite_core::ErrorKind::Internal) error; see [`catch_panic`].
+/// A layer that answers a panic in a handler with an error.
+///
+/// The error is [`Internal`](twite_core::ErrorKind::Internal); see
+/// [`catch_panic`].
 pub type CatchPanicLayer =
     tower_http::catch_panic::CatchPanicLayer<fn(Box<dyn Any + Send + 'static>) -> Response>;
 
-/// A layer that answers a panic in a handler with an
-/// [`Internal`](twite_core::ErrorKind::Internal) error: [`handle_panic`] in
-/// tower-http's `CatchPanicLayer`.
+/// A layer that answers a panic in a handler with an error.
+///
+/// The error is [`Internal`](twite_core::ErrorKind::Internal): [`handle_panic`]
+/// in tower-http's `CatchPanicLayer`.
 #[must_use]
 pub fn catch_panic() -> CatchPanicLayer {
     tower_http::catch_panic::CatchPanicLayer::custom(handle_panic)
 }
 
-/// Responds to a panic in a handler with an
-/// [`Internal`](twite_core::ErrorKind::Internal) error. The panic message is
-/// logged, never sent to the client.
+/// Answers a panic in a handler with an internal error.
+///
+/// The error is [`Internal`](twite_core::ErrorKind::Internal). The panic
+/// message is logged, never sent to the client.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "tower-http's `ResponseForPanic` passes the payload by value"

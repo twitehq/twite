@@ -1,20 +1,50 @@
-//! [`SqliteStore`]: tasks in a SQLite database.
+#![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![doc = include_str!("../README.md")]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use serde::{Deserialize, Serialize};
+use twite_config::{Config, ConfigError};
 use twite_core::{Error, Result};
-use uuid::Uuid;
-
-use super::{
+use twite_runtime::task::TaskStatus;
+use twite_runtime::task::store::{
     Idempotency, Inserted, StoreFuture, StoredRequest, StoredResponse, TaskRecord, TaskStore,
     TaskUpdate,
 };
-use crate::task::TaskStatus;
+use uuid::Uuid;
+
+/// The `[sqlite]` section, which [`SqliteStore::from_config`] reads.
+///
+/// ```toml
+/// [sqlite]
+/// path = "/var/lib/service/tasks.db"
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct SqliteConfig {
+    /// The database file, created if it does not exist.
+    pub path: PathBuf,
+}
+
+impl SqliteConfig {
+    /// The database file unless set.
+    pub const DEFAULT_PATH: &str = "tasks.db";
+}
+
+impl Default for SqliteConfig {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::from(Self::DEFAULT_PATH),
+        }
+    }
+}
 
 /// The table's schema. Timestamps are microseconds since the Unix epoch, and
 /// headers JSON arrays of name and value bytes.
@@ -53,9 +83,10 @@ const WITH_BODIES: &str = "id, route, status, created_at, started_at, finished_a
 const WITHOUT_BODIES: &str = "id, route, status, created_at, started_at, finished_at, retry_of, \
      idempotency_key, fingerprint, NULL, NULL, NULL, NULL, NULL, NULL, NULL, path";
 
-/// Keeps tasks in a SQLite database, so that they survive restarts: pending
-/// tasks run again when the server starts, and running ones fail with the
-/// code [`TASK_INTERRUPTED`](crate::task::TASK_INTERRUPTED).
+/// Keeps tasks in a SQLite database, so that they survive restarts.
+///
+/// Pending tasks run again when the server starts, and running ones fail with
+/// the code [`TASK_INTERRUPTED`](twite_runtime::task::TASK_INTERRUPTED).
 ///
 /// Queries run on tokio's blocking threads, one at a time.
 #[derive(Debug, Clone)]
@@ -71,6 +102,22 @@ impl SqliteStore {
     /// If the database cannot be opened or set up.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::setup(Connection::open(path).map_err(Error::internal)?)
+    }
+
+    /// Opens the database a configuration's `[sqlite]` section names, or
+    /// [`tasks.db`](SqliteConfig::DEFAULT_PATH) in the working directory.
+    ///
+    /// # Errors
+    ///
+    /// If the section is invalid, or the database cannot be opened or set up.
+    pub fn from_config(config: &Config) -> std::result::Result<Self, ConfigError> {
+        let config: SqliteConfig = config.section("sqlite")?;
+        Self::open(&config.path).map_err(|error| {
+            ConfigError::new(format!(
+                "cannot open the SQLite database {}: {error}",
+                config.path.display()
+            ))
+        })
     }
 
     /// A database in memory, for tests.
@@ -378,22 +425,32 @@ fn decode_headers(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use axum::body::{Body, to_bytes};
+    use axum::extract::Request;
+    use axum::http::header::LOCATION;
+    use axum::http::{Method, StatusCode};
+    use tower::ServiceExt as _;
+    use twite_config::Config;
+    use twite_runtime::Router;
+    use twite_runtime::task::store::{Inserted, TaskStore as _, conformance};
+    use twite_runtime::task::{Tasks, task};
+
     use super::SqliteStore;
 
     #[tokio::test]
     async fn passes_the_store_conformance_tests() {
-        super::super::conformance::run(&SqliteStore::open_in_memory().unwrap()).await;
+        conformance::run(&SqliteStore::open_in_memory().unwrap()).await;
     }
 
     #[tokio::test]
     async fn records_survive_reopening() {
-        use crate::task::store::{Inserted, TaskStore as _};
-
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tasks.db");
         let record = {
             let store = SqliteStore::open(&path).unwrap();
-            let record = crate::task::store::conformance::pending("/echo");
+            let record = conformance::pending("/echo");
             assert!(matches!(
                 store.insert(record.clone()).await.unwrap(),
                 Inserted::New
@@ -406,5 +463,65 @@ mod tests {
         assert_eq!(unfinished.len(), 1);
         assert_eq!(unfinished[0].id, record.id);
         assert_eq!(unfinished[0].request.as_ref().unwrap().body, "hello");
+    }
+
+    async fn call(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: &str,
+    ) -> (StatusCode, String, String) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .map(|value| value.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, location, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    async fn shout(text: String) -> String {
+        text.to_uppercase()
+    }
+
+    async fn slow() -> &'static str {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        "done"
+    }
+
+    #[tokio::test]
+    async fn pending_tasks_resume_after_a_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tasks.db");
+        let router = || Router::new().route("/shout", task(shout));
+
+        // A first application whose only slot is taken, so a task waits.
+        let before = Tasks::new()
+            .store(SqliteStore::open(&path).unwrap())
+            .max_running(1);
+        let app: axum::Router = router().route("/slow", task(slow)).tasks(before).into();
+        call(&app, Method::POST, "/slow", "").await;
+        let (status, pending, _) = call(&app, Method::POST, "/shout", "persisted").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        drop(app);
+
+        let config = Config::from_toml(&format!(
+            "[sqlite]\npath = {:?}",
+            path.display().to_string()
+        ))
+        .unwrap();
+        let tasks = Tasks::new().store(SqliteStore::from_config(&config).unwrap());
+        let after: axum::Router = router().tasks(tasks).into();
+        let (_, _, info) = call(&after, Method::GET, &format!("{pending}?wait=10"), "").await;
+        assert!(info.contains("\"completed\""), "{info}");
+        let (_, _, result) = call(&after, Method::GET, &format!("{pending}/result"), "").await;
+        assert_eq!(result, "PERSISTED");
     }
 }

@@ -90,6 +90,7 @@ pub use self::schedule::{Adaptive, Decision, Fixed, QueueView, Schedule, Schedul
 /// The code of errors for requests rejected because too many are waiting.
 pub const QUEUE_FULL: &str = "batch_queue_full";
 
-/// The code of errors for requests the schedule gives up on, such as those
-/// that cannot finish within [`Adaptive`]'s maximum latency.
+/// The code of errors for requests a schedule gives up on.
+///
+/// Such as those that cannot finish within [`Adaptive`]'s maximum latency.
 pub const LATENCY_EXCEEDED: &str = "batch_latency_exceeded";

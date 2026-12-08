@@ -23,16 +23,25 @@ and this project adheres to
   `IntoResponse` and converts from axum's extractor rejections.
   `check::Check`, what health probes watch, with its `check::CheckStatus`:
   starting, up or failed; `check::from_fn` makes one from a closure.
-- `twite-config`: `Config`, a service's settings (server, tasks, batch
-  endpoints, and single routes under `[routes."/path"]`: their timeout, body
-  size limit, concurrency limit and batch settings), loaded by `Config::load` from
-  `twite.toml` or the file named by `TWITE_CONFIG`, then `TWITE_`
-  environment variables for its sections (`TWITE_SERVER__TIMEOUT=30s`);
-  other `TWITE_` variables are left to the application. Durations read as
-  `"60s"` or `"1h 30m"` and sizes as `"100 MiB"`; limits are non-zero; unknown keys and invalid
-  combinations are errors.
+- `twite-sqlite`: `SqliteStore`, a task store in a SQLite database, so tasks
+  survive restarts, opened at a path or with `SqliteStore::from_config` from
+  the `[sqlite]` section. `twite` re-exports it as `twite::sqlite` with the
+  `sqlite` feature.
+- `twite-config`: `Config`, a service's settings as a document of sections,
+  loaded with figment by `Config::load` from `twite.toml` or the file named
+  by `TWITE_CONFIG`, then `TWITE_` environment variables
+  (`TWITE_SERVER__TIMEOUT=30s`). Each component reads its own section into
+  its own type with `Config::section`, and so can the application; errors
+  name the setting and where it came from. `duration` and `size` serde
+  helpers read `"60s"` or `"1h 30m"`, and `"100 MiB"`.
+- `twite`: the facade. Each item has one import path: `Router`, `serve`,
+  `Error` and the modules at the root, and one `health` module for the
+  probes and the checks they watch.
 - `twite-runtime`:
-  - `routing::Router`: a service's endpoints. `route(path, handler)` makes
+  - `config`: the sections the runtime reads, `ServerConfig`, `RouteConfig`,
+    `BatchConfig` and `TasksConfig`, with unknown keys and conflicting
+    schedules as errors;
+  - `Router`: a service's endpoints. `route(path, handler)` makes
     `handler` answer `POST` on `path`; anything else axum can do goes in an
     `axum::Router` merged or nested in. Unknown paths and methods are
     answered with twite errors. The outermost router is the application:
@@ -70,8 +79,9 @@ and this project adheres to
     pending task resumed after a restart, goes through the router and its
     middleware again. `Tasks` runs them, with `max_running`, a time to
     live, a result size limit and a wait limit, and keeps them in a
-    `TaskStore`: `MemoryStore` by default, or `SqliteStore` with the
-    `sqlite` feature, which survives restarts;
+    `TaskStore`: `MemoryStore` by default, or `twite-sqlite`'s
+    `SqliteStore`, which survives restarts. The store conformance tests are
+    public with the `test-util` feature;
   - `telemetry`: request ids (`x-request-id`), a `request` tracing span per
     request with its method, route, request id, status and latency, and
     metrics recorded through the `metrics` facade: HTTP request duration
@@ -112,8 +122,6 @@ and this project adheres to
     precedence;
     configured paths with no endpoint are rejected at startup. `KIB`,
     `MIB` and `GIB` for sizes;
-  - `prelude`: `Router`, `serve`, `Json`, `Error`, `Result`,
-    `EndpointExt` and the size constants;
   - `health::Probes`: the liveness and readiness probes, `/livez` and
     `/readyz` (paths configurable), served by `routes()` to merge into a
     router. `readiness(check)` adds a check readiness waits for, failing

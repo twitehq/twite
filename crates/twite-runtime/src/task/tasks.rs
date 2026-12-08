@@ -19,7 +19,6 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 use tower::ServiceExt as _;
-use twite_config::TasksConfig;
 use twite_core::{Error, ErrorKind, Result};
 use uuid::Uuid;
 
@@ -32,6 +31,7 @@ use super::store::{
     TaskUpdate,
 };
 use super::{Resume, Resumed};
+use crate::config::{Config, ConfigError, TasksConfig};
 use crate::{endpoint, telemetry};
 
 const PENDING: &[TaskStatus] = &[TaskStatus::Pending];
@@ -128,8 +128,8 @@ impl Tasks {
         })
     }
 
-    /// Sets where tasks are kept, such as a `SqliteStore` so that they
-    /// survive restarts.
+    /// Sets where tasks are kept, such as `twite-sqlite`'s `SqliteStore`, so
+    /// that they survive restarts.
     #[must_use]
     pub fn store(self, store: impl TaskStore) -> Self {
         self.with(|settings| settings.store = Arc::new(store))
@@ -185,28 +185,26 @@ impl Tasks {
         self.with(|settings| settings.sensitive_headers = headers)
     }
 
-    /// The tasks a configuration describes, in memory unless it names a
-    /// SQLite database.
+    /// The tasks a configuration's `[tasks]` section describes, kept in
+    /// memory: give them another store with [`store`](Self::store).
     ///
     /// # Errors
     ///
-    /// An [`Internal`](ErrorKind::Internal) error if a sensitive header name
-    /// is invalid, or the SQLite database cannot be opened, or is set
-    /// without the `sqlite` feature.
-    pub fn from_config(config: &TasksConfig) -> Result<Self> {
-        let invalid =
-            |message: String| Error::internal(format!("invalid configuration: {message}"));
+    /// If the section is invalid, such as a sensitive header with an invalid
+    /// name.
+    pub fn from_config(config: &Config) -> std::result::Result<Self, ConfigError> {
+        let config: TasksConfig = config.section("tasks")?;
         let headers = config
             .sensitive_headers
             .iter()
             .map(|name| {
                 HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-                    invalid(format!(
+                    ConfigError::new(format!(
                         "tasks.sensitive_headers has an invalid name {name:?}"
                     ))
                 })
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut tasks = Self::new()
             .ttl(config.ttl)
             .max_result_size(config.max_result_size)
@@ -217,23 +215,6 @@ impl Tasks {
         }
         if let Some(timeout) = config.timeout {
             tasks = tasks.timeout(timeout);
-        }
-        if let Some(path) = &config.sqlite {
-            #[cfg(feature = "sqlite")]
-            {
-                let store = super::store::SqliteStore::open(path).map_err(|error| {
-                    invalid(format!(
-                        "cannot open tasks.sqlite {}: {error}",
-                        path.display()
-                    ))
-                })?;
-                tasks = tasks.store(store);
-            }
-            #[cfg(not(feature = "sqlite"))]
-            return Err(invalid(format!(
-                "tasks.sqlite is set to {}, but twite was built without the `sqlite` feature",
-                path.display()
-            )));
         }
         Ok(tasks)
     }

@@ -1,68 +1,7 @@
-//! Health probes: [`Probes`] serves a liveness probe, [`LIVEZ`], and a
-//! readiness probe, [`READYZ`].
+//! Health probes for liveness and readiness, over [`Check`]s.
 //!
-//! The two answer different questions. Liveness: should the process be
-//! restarted? Readiness: should it be sent requests now? Both watch
-//! [`Check`]s, such as a [`ModelHandle`], and read the same
-//! [`CheckStatus`] two ways:
-//!
-//! | Status | Readiness | Liveness |
-//! |---|---|---|
-//! | [`Starting`](CheckStatus::Starting) | fails | passes |
-//! | [`Up`](CheckStatus::Up) | passes | passes |
-//! | [`Failed`](CheckStatus::Failed) | fails | fails |
-//!
-//! Which probe watches which check is the service's choice: a model that
-//! failed to load fails liveness only if liveness watches it, so the process
-//! is restarted to load it again.
-//!
-//! ```
-//! use axum::extract::FromRef;
-//! use twite_runtime::Router;
-//! use twite_runtime::extract::{Model, ModelHandle};
-//! use twite_runtime::health::Probes;
-//!
-//! struct Embedder;
-//! struct Reranker;
-//!
-//! #[derive(Clone, FromRef)]
-//! struct App {
-//!     embedder: ModelHandle<Embedder>,
-//!     reranker: ModelHandle<Reranker>,
-//! }
-//!
-//! async fn embed(_: Model<Embedder>) -> &'static str {
-//!     "embedded"
-//! }
-//!
-//! let probes = Probes::new()
-//!     .readiness_model::<Embedder>()
-//!     .readiness_model::<Reranker>()
-//!     .liveness_model::<Embedder>();
-//!
-//! let app: Router = Router::new()
-//!     .route("/embed", embed)
-//!     .merge(probes.routes())
-//!     .with_state(App {
-//!         embedder: ModelHandle::new(Embedder),
-//!         reranker: ModelHandle::new(Reranker),
-//!     });
-//! ```
-//!
-//! A model the state does not hold does not compile:
-//!
-//! ```compile_fail,E0277
-//! use twite_runtime::Router;
-//! use twite_runtime::extract::ModelHandle;
-//! use twite_runtime::health::Probes;
-//!
-//! struct Embedder;
-//! struct Reranker;
-//!
-//! let app: Router = Router::new()
-//!     .merge(Probes::new().readiness_model::<Reranker>().routes())
-//!     .with_state(ModelHandle::new(Embedder));
-//! ```
+//! [`Probes`] serves a liveness probe, [`LIVEZ`], and a readiness probe,
+//! [`READYZ`].
 
 use std::fmt;
 use std::sync::Arc;
@@ -84,8 +23,7 @@ pub const LIVEZ: &str = "/livez";
 /// [`Probes::readiness_path`].
 pub const READYZ: &str = "/readyz";
 
-/// The code of the readiness probe's error while a check is starting or
-/// failed.
+/// The code of the readiness probe's error while a check is not up.
 pub const NOT_READY: &str = "not_ready";
 
 /// The code of the liveness probe's error once a check failed.
@@ -94,8 +32,70 @@ pub const NOT_LIVE: &str = "not_live";
 /// A check a probe watches: given, or read from the state on each probe.
 type Watched<S> = Arc<dyn Fn(&S) -> Arc<dyn Check> + Send + Sync>;
 
-/// A service's health probes, and the [`Check`]s they watch; see the [module
-/// documentation](self).
+/// A service's health probes, and the [`Check`]s they watch.
+///
+/// The two answer different questions. Liveness: should the process be
+/// restarted? Readiness: should it be sent requests now? Both watch
+/// [`Check`]s, such as a [`ModelHandle`], and read the same
+/// [`CheckStatus`] two ways:
+///
+/// | Status | Readiness | Liveness |
+/// |---|---|---|
+/// | [`Starting`](CheckStatus::Starting) | fails | passes |
+/// | [`Up`](CheckStatus::Up) | passes | passes |
+/// | [`Failed`](CheckStatus::Failed) | fails | fails |
+///
+/// Which probe watches which check is the service's choice: a model that
+/// failed to load fails liveness only if liveness watches it, so the process
+/// is restarted to load it again.
+///
+/// ```
+/// use axum::extract::FromRef;
+/// use twite_runtime::Router;
+/// use twite_runtime::extract::{Model, ModelHandle};
+/// use twite_runtime::health::Probes;
+///
+/// struct Embedder;
+/// struct Reranker;
+///
+/// #[derive(Clone, FromRef)]
+/// struct App {
+///     embedder: ModelHandle<Embedder>,
+///     reranker: ModelHandle<Reranker>,
+/// }
+///
+/// async fn embed(_: Model<Embedder>) -> &'static str {
+///     "embedded"
+/// }
+///
+/// let probes = Probes::new()
+///     .readiness_model::<Embedder>()
+///     .readiness_model::<Reranker>()
+///     .liveness_model::<Embedder>();
+///
+/// let app: Router = Router::new()
+///     .route("/embed", embed)
+///     .merge(probes.routes())
+///     .with_state(App {
+///         embedder: ModelHandle::new(Embedder),
+///         reranker: ModelHandle::new(Reranker),
+///     });
+/// ```
+///
+/// A model the state does not hold does not compile:
+///
+/// ```compile_fail,E0277
+/// use twite_runtime::Router;
+/// use twite_runtime::extract::ModelHandle;
+/// use twite_runtime::health::Probes;
+///
+/// struct Embedder;
+/// struct Reranker;
+///
+/// let app: Router = Router::new()
+///     .merge(Probes::new().readiness_model::<Reranker>().routes())
+///     .with_state(ModelHandle::new(Embedder));
+/// ```
 ///
 /// `S` is the state of the router the probes are merged into, which the
 /// checks of [`readiness_model`](Self::readiness_model) and
@@ -290,8 +290,7 @@ mod tests {
 
     use axum::extract::FromRef;
     use axum::http::{Method, StatusCode};
-    use twite_core::Check;
-    use twite_core::check::{self, CheckStatus};
+    use twite_core::check::{self, Check, CheckStatus};
 
     use super::{NOT_LIVE, NOT_READY, Probes};
     use crate::Router;

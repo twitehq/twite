@@ -1,4 +1,4 @@
-//! [`Endpoint`]s: what [`Router::route`](crate::Router::route) takes.
+//! Endpoints, what [`Router::route`](crate::Router::route) takes, and their limits.
 //!
 //! An endpoint answers `POST` requests to its path. It is a handler function
 //! taking extractors, or an [`Endpoint`] made from one:
@@ -14,8 +14,9 @@
 //! use std::time::Duration;
 //!
 //! use axum::body::Bytes;
+//! use twite_runtime::Router;
 //! use twite_runtime::batch::{Batch, batch};
-//! use twite_runtime::prelude::*;
+//! use twite_runtime::endpoint::{EndpointExt as _, MIB};
 //! use twite_runtime::task::task;
 //!
 //! async fn transcribe(audio: Bytes) -> String {
@@ -73,8 +74,10 @@ pub(crate) use self::limits::{
 pub use self::limits::{GIB, KIB, MIB};
 
 /// An endpoint with settings: a [`batch`](crate::batch::batch), a
-/// [`task`](crate::task::task), or a handler function with limits from
-/// [`EndpointExt`]. See the [module documentation](self).
+/// [`task`](crate::task::task), or a limited handler.
+///
+/// A handler function gets limits from [`EndpointExt`]. See the [module
+/// documentation](self).
 ///
 /// `K` is the kind of endpoint, whose own settings, such as a batch's
 /// [`max_batch_size`](Self::max_batch_size), are methods of
@@ -153,8 +156,9 @@ impl<K> fmt::Debug for Endpoint<K> {
     }
 }
 
-/// Sets the limits of a handler function, making it an [`Endpoint`]:
-/// `classify.timeout(..)`. See the [module documentation](self).
+/// Sets the limits of a handler function, such as `classify.timeout(..)`.
+///
+/// It makes the function an [`Endpoint`]. See the [module documentation](self).
 ///
 /// It is implemented for every type a handler can be, but only handlers can
 /// be routed.
@@ -181,10 +185,12 @@ pub trait EndpointExt: Sized {
 
 impl<H: Clone + Send + 'static> EndpointExt for H {}
 
-/// What [`Router::route`](crate::Router::route) takes: a handler function
-/// taking extractors, or an [`Endpoint`]. axum's method routers are handlers
-/// too but are not endpoints; route by method with an [`axum::Router`] in
-/// [`Router::merge`](crate::Router::merge).
+/// What [`Router::route`](crate::Router::route) takes: a handler or an
+/// [`Endpoint`].
+///
+/// A handler is a function taking extractors. axum's method routers are
+/// handlers too but are not endpoints; route by method with an [`axum::Router`]
+/// in [`Router::merge`](crate::Router::merge).
 ///
 /// `M` tells apart the kinds of endpoint it is implemented for; it is
 /// inferred.

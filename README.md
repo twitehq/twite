@@ -7,8 +7,8 @@
 
 **The model serving framework for Rust.**
 
-Declare a service with typed methods, and get an HTTP server with adaptive
-batching, async tasks, health checks and metrics, built on axum.
+Write handlers as plain async functions, and get endpoints with adaptive
+batching, background tasks, health probes and metrics, built on axum.
 
 [![Build](https://img.shields.io/github/actions/workflow/status/twitehq/twite/build.yml?branch=main&label=build&style=flat-square)](https://github.com/twitehq/twite/actions/workflows/build.yml)
 [![Security](https://img.shields.io/github/actions/workflow/status/twitehq/twite/security.yml?branch=main&label=security&style=flat-square)](https://github.com/twitehq/twite/actions/workflows/security.yml)
@@ -25,11 +25,13 @@ batching, async tasks, health checks and metrics, built on axum.
 
 ## Features
 
-- **Typed services**: declare a service and its methods; Twite generates the HTTP routes, request parsing and response encoding.
-- **Adaptive batching**: requests to a batchable method are grouped into batches sized to meet a latency target.
-- **Any model**: bring your own inference code, such as ONNX Runtime through `ort` or Candle, for LLMs and non-LLM models alike.
-- **Async tasks**: long-running methods can be submitted as jobs and polled for status and results.
-- **Observability**: health and readiness probes, Prometheus metrics and structured logs.
+- **Plain axum**: endpoints are async functions taking extractors; anything else axum does merges in, and a router converts back into an `axum::Router`.
+- **Adaptive batching**: requests to a batch endpoint are grouped into batches sized to meet a latency target.
+- **Any model**: bring your own inference code, such as ONNX Runtime through `ort` or Candle, for LLMs and non-LLM models alike; models load in the background.
+- **Background tasks**: long-running endpoints answer at once, and clients follow, wait for, cancel or retry their tasks; with `twite-sqlite`, tasks survive restarts.
+- **Streaming and uploads**: Server-Sent Events and newline-delimited JSON responses, and multipart uploads read into typed structs.
+- **Limits per endpoint**: a timeout, a body size limit and a concurrency limit each, overridable from configuration.
+- **Observability**: liveness and readiness probes, Prometheus metrics and structured logs.
 
 ## Requirements
 
@@ -40,9 +42,10 @@ batching, async tasks, health checks and metrics, built on axum.
 | Crate | Description |
 |---|---|
 | [`twite`](crates/twite) | The framework |
-| [`twite-core`](crates/twite-core) | Core types such as `Error`, re-exported by `twite`; what model-library integrations depend on |
-| [`twite-runtime`](crates/twite-runtime) | Serving runtime (HTTP, batching, health, metrics), re-exported by `twite` as `twite::routing`, `twite::extract` and so on |
-| [`twite-config`](crates/twite-config) | Configuration from a TOML file and `TWITE_` environment variables, re-exported as `twite::config` |
+| [`twite-core`](crates/twite-core) | Core types such as `Error` and `Check`, re-exported by `twite`; what model-library integrations depend on |
+| [`twite-runtime`](crates/twite-runtime) | Serving runtime (endpoints, batching, tasks, health, metrics), re-exported by `twite` as `twite::Router`, `twite::extract` and so on |
+| [`twite-config`](crates/twite-config) | Configuration from a TOML file and `TWITE_` environment variables, re-exported in `twite::config` |
+| [`twite-sqlite`](crates/twite-sqlite) | A SQLite task store, so tasks survive restarts, re-exported as `twite::sqlite` with the `sqlite` feature |
 | [`twite-macros`](crates/twite-macros) | Procedural macros, such as `#[derive(FromMultipart)]`, re-exported with the `macros` feature |
 | [`twite-cli`](crates/twite-cli) | The `twite` command-line tool |
 

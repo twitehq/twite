@@ -71,8 +71,9 @@ where
     Blocking { jobs }
 }
 
-/// A service that runs a blocking function on a thread of its own; see
-/// [`blocking`].
+/// A service that runs a blocking function on a thread of its own.
+///
+/// See [`blocking`].
 pub struct Blocking<Req, Out> {
     jobs: mpsc::Sender<Job<Req, Out>>,
 }

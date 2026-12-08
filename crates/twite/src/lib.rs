@@ -10,17 +10,27 @@ mod book {
     struct Introduction;
 }
 
-/// Configuration from a TOML file and environment variables.
-#[doc(no_inline)]
-pub use twite_config as config;
 #[doc(inline)]
-pub use twite_config::Config;
-#[doc(inline)]
-pub use twite_core::*;
-#[doc(inline)]
-pub use twite_runtime::extract::Json;
+pub use twite_core::{Error, ErrorKind, Result};
 #[doc(inline)]
 pub use twite_runtime::{
-    Router, batch, endpoint, extract, handler, health, middleware, prelude, response, routing,
-    serve, shutdown_signal, task, telemetry,
+    Router, Serve, batch, config, endpoint, extract, handler, middleware, response, serve,
+    shutdown_signal, task, telemetry,
 };
+
+pub mod health {
+    //! Health probes for liveness and readiness, and the [`Check`]s they watch.
+    //!
+    //! [`Probes`] serves [`LIVEZ`] and [`READYZ`] over checks such as model
+    //! handles, or ones made with [`from_fn`].
+
+    #[doc(inline)]
+    pub use twite_core::check::{Check, CheckStatus, FromFn, from_fn};
+    #[doc(inline)]
+    pub use twite_runtime::health::{LIVEZ, NOT_LIVE, NOT_READY, Probes, READYZ};
+}
+/// A SQLite task store, so tasks survive restarts.
+#[cfg(feature = "sqlite")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sqlite")))]
+#[doc(no_inline)]
+pub use twite_sqlite as sqlite;

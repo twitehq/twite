@@ -14,8 +14,9 @@ use twite_core::{Error, Result};
 
 use super::{Frame, Frames, log};
 
-/// One Server-Sent Event: data, and optionally an event name and an id. See
-/// [`Sse::events`].
+/// One Server-Sent Event: data, and optionally a name and an id.
+///
+/// See [`Sse::events`].
 ///
 /// The name lets a client tell kinds of messages apart, such as `token` and
 /// `usage`; the id is sent back as `Last-Event-ID` when a browser reconnects.
@@ -51,8 +52,9 @@ impl<T> Event<T> {
     }
 }
 
-/// How an [`Sse`] stream says it ended normally, so a client can tell the end
-/// from a lost connection.
+/// How an [`Sse`] stream marks its normal end.
+///
+/// So a client can tell the end from a lost connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
     /// An event with this name and `null` data: `event: done`. The default,
@@ -64,8 +66,10 @@ pub enum End {
     None,
 }
 
-/// A Server-Sent Events response (`text/event-stream`): one `data:` message
-/// per item, as JSON. See the [module documentation](super).
+/// A Server-Sent Events response: one `data:` message per item.
+///
+/// It is sent as `text/event-stream`, each item as JSON. See the [module
+/// documentation](super).
 ///
 /// It ends with an [`End`] message, `event: done` unless set otherwise, and
 /// sends a keep-alive comment every 15 seconds without messages, so proxies

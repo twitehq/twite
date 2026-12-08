@@ -15,7 +15,7 @@ use twite_core::{Error, Result};
 
 use super::{Field, FromField, check_content_type};
 
-/// An uploaded file, in memory.
+/// An uploaded file, read into memory, with its name and content type.
 ///
 /// It is a field of a [multipart form](super), or, as an extractor of its
 /// own, the whole request body, with the request's `Content-Type`:
@@ -139,9 +139,10 @@ impl<S: Send + Sync> FromRequest<S> for File {
     }
 }
 
-/// An uploaded file, streamed to a temporary file as it arrives, so it need
-/// not fit in memory. The file is deleted when this is dropped, unless it is
-/// [persisted](Self::persist).
+/// An uploaded file, streamed to a temporary file as it arrives.
+///
+/// So it need not fit in memory. The file is deleted when this is dropped,
+/// unless it is [persisted](Self::persist).
 ///
 /// Like [`File`], it is a field of a [multipart form](super) or the whole
 /// request body.
@@ -337,7 +338,8 @@ mod tests {
             Router::new()
                 .route("/memory", in_memory)
                 .route("/disk", on_disk)
-                .config(crate::testing::server("max_body_size = 8")),
+                .config(&crate::testing::server("max_body_size = 8"))
+                .unwrap(),
         );
 
         let reply = send(&app, upload("/memory", "image/png", b"png data")).await;

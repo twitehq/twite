@@ -4,8 +4,9 @@ use twite_core::{Error, Result};
 
 use super::items::Batch;
 
-/// What a batch returns: one output per input, in input order, or an error
-/// for the whole batch.
+/// What a batch returns: one output per input, or one error for all.
+///
+/// The outputs are in the inputs' order.
 ///
 /// | Returned | Meaning |
 /// |---|---|
