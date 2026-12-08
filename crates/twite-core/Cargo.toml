@@ -1,0 +1,42 @@
+# https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package]
+name = "twite-core"
+description = "Core traits and types of the Twite model serving framework"
+readme = "./README.md"
+keywords = ["inference", "serving", "batching", "machine-learning", "framework"]
+categories = ["asynchronous", "web-programming::http-server", "science"]
+
+version = { workspace = true }
+rust-version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+publish = { workspace = true }
+
+authors = { workspace = true }
+repository = { workspace = true }
+documentation = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+
+# `IntoResponse` for `Error`, and conversions from axum's extractor rejections
+axum = ["dep:axum", "dep:tracing"]
+
+[dependencies]
+serde = { workspace = true }
+
+axum = { workspace = true, optional = true, features = ["json"] }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true
