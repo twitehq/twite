@@ -53,23 +53,28 @@ pub struct ServerConfig {
     /// `TcpListener::bind(&config.server.address)`.
     pub address: String,
     /// How long a request may take before it is answered with a timeout
-    /// error.
-    #[serde(with = "twite_config::duration")]
-    pub timeout: Duration,
-    /// How many requests may be handled at once, or no limit.
+    /// error. It replaces the outermost router's
+    /// [`Limits`](crate::endpoint::Limits), or else
+    /// [`DEFAULT_TIMEOUT`](Self::DEFAULT_TIMEOUT).
+    #[serde(with = "twite_config::optional_duration")]
+    pub timeout: Option<Duration>,
+    /// How many requests may be handled at once. It replaces the outermost
+    /// router's [`Limits`](crate::endpoint::Limits), or else there is no
+    /// limit.
     pub max_concurrency: Option<NonZeroUsize>,
-    /// The largest request body accepted, in bytes; larger bodies are
-    /// answered with a payload-too-large error.
-    #[serde(with = "twite_config::size")]
-    pub max_body_size: usize,
+    /// The largest request body accepted, in bytes. It replaces the
+    /// outermost router's [`Limits`](crate::endpoint::Limits), or else
+    /// [`DEFAULT_MAX_BODY_SIZE`](Self::DEFAULT_MAX_BODY_SIZE).
+    #[serde(with = "twite_config::optional_size")]
+    pub max_body_size: Option<usize>,
 }
 
 impl ServerConfig {
     /// The address listened on unless set.
     pub const DEFAULT_ADDRESS: &str = "0.0.0.0:3000";
-    /// The largest request body accepted unless set: 2 MiB.
+    /// The largest request body accepted unless set, in code or here: 2 MiB.
     pub const DEFAULT_MAX_BODY_SIZE: usize = 2 * 1024 * 1024;
-    /// How long a request may take unless set.
+    /// How long a request may take unless set, in code or here: a minute.
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_mins(1);
 }
 
@@ -77,9 +82,9 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             address: Self::DEFAULT_ADDRESS.to_owned(),
-            timeout: Self::DEFAULT_TIMEOUT,
+            timeout: None,
             max_concurrency: None,
-            max_body_size: Self::DEFAULT_MAX_BODY_SIZE,
+            max_body_size: None,
         }
     }
 }
@@ -352,7 +357,7 @@ mod tests {
             "#,
         );
 
-        assert_eq!(config.server.max_body_size, 512 * 1024);
+        assert_eq!(config.server.max_body_size, Some(512 * 1024));
         let route = &config.routes["/transcribe"];
         assert_eq!(route.timeout, Some(Duration::from_mins(5)));
         assert_eq!(route.max_body_size, Some(100 * 1024 * 1024));

@@ -1,17 +1,18 @@
-//! Middleware: the usual [`layers`], and middleware failures as errors.
+//! Middleware: the usual [`Layers`], and middleware failures as errors.
 //!
 //! ```
-//! use twite_runtime::{Router, middleware};
+//! use twite_runtime::Router;
+//! use twite_runtime::middleware::Layers;
 //!
 //! let app: Router = Router::new()
 //!     .route("/hello", || async { "hello" })
-//!     .layer(middleware::layers());
+//!     .layer(Layers::new());
 //! ```
 //!
 //! | Failure | Plug in |
 //! |---|---|
 //! | A middleware fails, such as a timeout or load shedding | [`handle_error`] with axum's `HandleErrorLayer` |
-//! | A handler panics | [`catch_panic`], or [`handle_panic`] with tower-http's `CatchPanicLayer::custom` |
+//! | A handler panics | [`CatchPanicLayer`] |
 //!
 //! They work in plain axum routers too:
 //!
@@ -21,14 +22,13 @@
 //! use axum::error_handling::HandleErrorLayer;
 //! use axum::routing::get;
 //! use tower::ServiceBuilder;
-//! use tower_http::catch_panic::CatchPanicLayer;
-//! use twite_runtime::middleware;
+//! use twite_runtime::middleware::{self, CatchPanicLayer};
 //!
 //! let app: axum::Router = axum::Router::new()
 //!     .route("/", get(|| async { "hello" }))
 //!     .layer(
 //!         ServiceBuilder::new()
-//!             .layer(CatchPanicLayer::custom(middleware::handle_panic))
+//!             .layer(CatchPanicLayer::new())
 //!             .layer(HandleErrorLayer::new(middleware::handle_error))
 //!             .timeout(Duration::from_secs(60)),
 //!     );
@@ -36,17 +36,16 @@
 //!
 //! [`Error`]: twite_core::Error
 
-use std::any::Any;
+mod layers;
+mod panic;
 
 use axum::BoxError;
-use axum::response::{IntoResponse, Response};
-use tower::ServiceBuilder;
-use tower::layer::util::{Identity, Stack};
 use tower::load_shed::error::Overloaded;
 use tower::timeout::error::Elapsed;
 use twite_core::Error;
 
-use crate::telemetry::TelemetryLayer;
+pub use self::layers::Layers;
+pub use self::panic::{CatchPanic, CatchPanicLayer};
 
 /// Converts a middleware's error into an [`Error`]:
 ///
@@ -90,58 +89,13 @@ pub(crate) fn overloaded() -> Error {
     Error::overloaded("The service is overloaded.")
 }
 
-/// The usual layers of an application: telemetry and a panic handler.
-///
-/// [`TelemetryLayer`] wraps [`catch_panic`], so that panics are traced and
-/// counted.
-#[must_use]
-pub fn layers() -> Layers {
-    ServiceBuilder::new()
-        .layer(TelemetryLayer::new())
-        .layer(catch_panic())
-        .into_inner()
-}
-
-/// The layers [`layers`] returns: telemetry around a panic handler.
-pub type Layers = Stack<CatchPanicLayer, Stack<TelemetryLayer, Identity>>;
-
-/// A layer that answers a panic in a handler with an error.
-///
-/// The error is [`Internal`](twite_core::ErrorKind::Internal); see
-/// [`catch_panic`].
-pub type CatchPanicLayer =
-    tower_http::catch_panic::CatchPanicLayer<fn(Box<dyn Any + Send + 'static>) -> Response>;
-
-/// A layer that answers a panic in a handler with an error.
-///
-/// The error is [`Internal`](twite_core::ErrorKind::Internal): [`handle_panic`]
-/// in tower-http's `CatchPanicLayer`.
-#[must_use]
-pub fn catch_panic() -> CatchPanicLayer {
-    tower_http::catch_panic::CatchPanicLayer::custom(handle_panic)
-}
-
-/// Answers a panic in a handler with an internal error.
-///
-/// The error is [`Internal`](twite_core::ErrorKind::Internal). The panic
-/// message is logged, never sent to the client.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "tower-http's `ResponseForPanic` passes the payload by value"
-)]
-#[must_use]
-pub fn handle_panic(panic: Box<dyn Any + Send + 'static>) -> Response {
-    Error::from_panic(&*panic).into_response()
-}
-
 #[cfg(test)]
 mod tests {
-    use axum::http::StatusCode;
     use tower::load_shed::error::Overloaded;
     use tower::timeout::error::Elapsed;
     use twite_core::{Error, ErrorKind};
 
-    use super::{from_box_error, handle_panic};
+    use super::from_box_error;
 
     #[test]
     fn box_errors_map_by_type() {
@@ -161,17 +115,5 @@ mod tests {
         let kept = from_box_error(Box::new(Error::forbidden("no").with_code("custom")));
         assert_eq!(kept.kind(), ErrorKind::Forbidden);
         assert_eq!(kept.code(), "custom");
-    }
-
-    #[test]
-    fn panics_are_internal_errors() {
-        for payload in [
-            Box::new("static str") as Box<dyn std::any::Any + Send>,
-            Box::new(String::from("string")),
-            Box::new(42),
-        ] {
-            let response = handle_panic(payload);
-            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        }
     }
 }

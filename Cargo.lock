@@ -243,6 +243,74 @@ dependencies = [
 ]
 
 [[package]]
+name = "example-batching"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "twite",
+]
+
+[[package]]
+name = "example-config"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "serde",
+ "tokio",
+ "tracing-subscriber",
+ "twite",
+]
+
+[[package]]
+name = "example-hello"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "tracing-subscriber",
+ "twite",
+]
+
+[[package]]
+name = "example-models"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "tracing-subscriber",
+ "twite",
+]
+
+[[package]]
+name = "example-streaming"
+version = "0.0.0"
+dependencies = [
+ "futures-util",
+ "tokio",
+ "tracing-subscriber",
+ "twite",
+]
+
+[[package]]
+name = "example-tasks"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "tracing-subscriber",
+ "twite",
+]
+
+[[package]]
+name = "example-uploads"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "tokio",
+ "tracing-subscriber",
+ "twite",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

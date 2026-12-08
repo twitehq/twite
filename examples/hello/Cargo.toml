@@ -1,0 +1,23 @@
+# https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package]
+name = "example-hello"
+description = "The smallest twite service"
+version = "0.0.0"
+rust-version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+publish = false
+
+[[bin]]
+name = "example-hello"
+path = "main.rs"
+
+[dependencies]
+twite = { workspace = true }
+
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

@@ -45,16 +45,18 @@ and this project adheres to
     `handler` answer `POST` on `path`; anything else axum can do goes in an
     `axum::Router` merged or nested in. Unknown paths and methods are
     answered with twite errors. The outermost router is the application:
-    `tasks(..)` sets its `Tasks` (in memory by default), `config(..)` its
-    `[server]` limits (a 60-second timeout and a 2 MiB body size limit by
-    default, an optional concurrency limit) and route and batch overrides;
+    `tasks(..)` sets its `Tasks` (in memory by default), `limits(..)` its
+    default `endpoint::Limits` (a 60-second timeout and a 2 MiB body size
+    limit unless set, and an optional concurrency limit), and `config(..)`
+    applies `[server]` over those limits, and route and batch overrides;
     merging or nesting a router with these settings panics. Converting it into an
     `axum::Router` builds the whole application, and resumes the pending
     tasks a durable store kept;
   - `extract`: `Json`, `Path` and `Query` whose rejection is a Twite error;
   - `handler`: the `not_found` and `method_not_allowed` fallbacks;
   - `middleware`: `handle_error` for middleware errors (timeouts, load
-    shedding) and `handle_panic` for panics;
+    shedding), `CatchPanicLayer` for panics, and `Layers`, the usual layers
+    of an application: telemetry around the panic handler;
   - `batch`: `batch(f)` and `batch_blocking(f)` turn a batch function
     (`Batch<In>`, optionally after `State<T>`, to `Batch<Out>`) into an
     endpoint that batches concurrent requests; `BatchLayer` does the same
@@ -132,7 +134,7 @@ and this project adheres to
   - `serve(listener, app)`: `axum::serve` with a graceful shutdown on
     Ctrl+C or `SIGTERM` (`shutdown_signal`), or on a signal of its own;
   - `telemetry::TelemetryLayer` (request ids, spans and HTTP metrics),
-    `middleware::catch_panic` and `middleware::layers`, the two together.
+    `middleware::CatchPanicLayer` and `middleware::Layers`, the two together.
     With the `prometheus` feature (on by default in `twite`),
     `telemetry::Prometheus::install` installs a recorder and `routes()`
     serves `/metrics`.

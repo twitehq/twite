@@ -13,7 +13,7 @@ use tokio::sync::Semaphore;
 use tower::{Layer, Service, ServiceExt as _};
 
 use crate::config::{Config, ConfigError, RouterConfig, ServerConfig};
-use crate::endpoint::{self, Defaults, EndpointRoutes, IntoEndpoint, ServerLimits};
+use crate::endpoint::{self, Defaults, EndpointRoutes, IntoEndpoint, Limits, ServerLimits};
 use crate::handler;
 use crate::task::Tasks;
 
@@ -96,16 +96,17 @@ pub struct Router<S = ()> {
 }
 
 /// The settings of the application a router is the outermost router of: see
-/// [`Router::tasks`] and [`Router::config`].
+/// [`Router::tasks`], [`Router::limits`] and [`Router::config`].
 #[derive(Clone, Default)]
 pub(crate) struct AppSettings {
     pub(crate) tasks: Option<Tasks>,
+    pub(crate) limits: Option<Limits>,
     pub(crate) config: Option<Arc<RouterConfig>>,
 }
 
 impl AppSettings {
     fn is_set(&self) -> bool {
-        self.tasks.is_some() || self.config.is_some()
+        self.tasks.is_some() || self.limits.is_some() || self.config.is_some()
     }
 }
 
@@ -129,6 +130,19 @@ where
     /// memory unless set. An application setting: see [`merge`](Self::merge).
     pub fn tasks(mut self, tasks: Tasks) -> Self {
         self.app.tasks = Some(tasks);
+        self
+    }
+
+    /// Sets the application's [`Limits`]: the defaults of every endpoint, and
+    /// a concurrency limit shared by them all. An endpoint's own limits, and
+    /// the configuration's `[server]` and `[routes]` sections, take
+    /// precedence. An application setting: see [`merge`](Self::merge).
+    ///
+    /// Without it, requests time out after 60 seconds, bodies are limited to
+    /// 2 MiB, and there is no concurrency limit. Health probes and metrics are
+    /// outside the concurrency limit.
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.app.limits = Some(limits);
         self
     }
 
@@ -188,14 +202,15 @@ where
     /// # Panics
     ///
     /// As in axum, if both routers have a route at the same path; and if the
-    /// other router has application settings, [`tasks`](Self::tasks) or
-    /// [`config`](Self::config), which belong to the outermost router.
+    /// other router has application settings, [`tasks`](Self::tasks),
+    /// [`limits`](Self::limits) or [`config`](Self::config), which belong to
+    /// the outermost router.
     pub fn merge(mut self, other: impl Into<Self>) -> Self {
         let other = other.into();
         assert!(
             !other.app.is_set(),
-            "a merged router has application settings: set tasks and config on the outermost \
-             router"
+            "a merged router has application settings: set tasks, limits and config on the \
+             outermost router"
         );
         self.endpoints.extend(other.endpoints);
         self.paths.extend(other.paths);
@@ -216,8 +231,8 @@ where
         let nested = router.into();
         assert!(
             !nested.app.is_set(),
-            "a nested router has application settings: set tasks and config on the outermost \
-             router"
+            "a nested router has application settings: set tasks, limits and config on the \
+             outermost router"
         );
         self.unlimited.extend(
             nested
@@ -310,15 +325,23 @@ impl Router {
         // Endpoints enforce their own limits, with these where they set none;
         // the application enforces these on its other routes, and its
         // concurrency limit on all but the health probes and metrics.
+        // The configuration's `[server]` settings replace the code's limits,
+        // which replace the built-in defaults.
+        let code = app.limits.unwrap_or_default();
         let server = app.config.as_ref().map(|config| &config.server);
         let defaults = Defaults {
-            timeout: server.map_or(ServerConfig::DEFAULT_TIMEOUT, |server| server.timeout),
-            max_body_size: server.map_or(ServerConfig::DEFAULT_MAX_BODY_SIZE, |server| {
-                server.max_body_size
-            }),
+            timeout: server
+                .and_then(|server| server.timeout)
+                .or(code.timeout)
+                .unwrap_or(ServerConfig::DEFAULT_TIMEOUT),
+            max_body_size: server
+                .and_then(|server| server.max_body_size)
+                .or(code.max_body_size)
+                .unwrap_or(ServerConfig::DEFAULT_MAX_BODY_SIZE),
         };
         let concurrency = server
             .and_then(|server| server.max_concurrency)
+            .or(code.max_concurrency)
             .map(|max| Arc::new(Semaphore::new(max.get())));
         let limits = Arc::new(ServerLimits {
             endpoints,
@@ -444,7 +467,7 @@ where
 /// [`Tasks`] and its configuration, with the
 /// application's limits on the routes that are not endpoints. Layers are only
 /// the ones added to the router, such as
-/// [`middleware::layers`](crate::middleware::layers).
+/// [`middleware::Layers`](crate::middleware::Layers).
 ///
 /// # Panics
 ///
@@ -605,8 +628,13 @@ mod tests {
         use serde_json::Value;
         use tokio::sync::Notify;
 
+        use crate::endpoint::Limits;
         use crate::health::{LIVEZ, NOT_LIVE, NOT_READY, Probes, READYZ};
         use crate::testing::{request, send, server};
+
+        async fn echo(body: String) -> String {
+            body
+        }
         use crate::{Router, middleware};
 
         /// Calls the app: `POST` for endpoints, `GET` for the health checks.
@@ -696,7 +724,7 @@ mod tests {
 
         #[tokio::test]
         async fn the_usual_layers_answer_panics_with_internal_errors() {
-            let app = axum::Router::from(routes().layer(middleware::layers()));
+            let app = axum::Router::from(routes().layer(middleware::Layers::new()));
             let (status, body) = call(&app, "/panic").await;
 
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -755,6 +783,70 @@ mod tests {
             let default = axum::Router::from(Router::new().route("/echo", echo));
             let reply = send(&default, request(Method::POST, "/echo", Some(&body))).await;
             assert_eq!(reply.status, StatusCode::OK);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_applications_limits_are_set_in_code() {
+            let limits = Limits::new()
+                .timeout(Duration::from_secs(5))
+                .max_body_size(16);
+            let app = axum::Router::from(routes().route("/echo", echo).limits(limits));
+
+            let started = tokio::time::Instant::now();
+            assert_eq!(call(&app, "/slow").await.0, StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(started.elapsed(), Duration::from_secs(5));
+            let reply = send(&app, request(Method::POST, "/echo", Some(&"a".repeat(32)))).await;
+            assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_configuration_replaces_the_codes_limits_one_by_one() {
+            let limits = Limits::new()
+                .timeout(Duration::from_secs(5))
+                .max_body_size(16);
+            // `[server]` sets the timeout only: the body size stays the code's.
+            let app = axum::Router::from(
+                routes()
+                    .route("/echo", echo)
+                    .limits(limits)
+                    .config(&server("timeout = \"200s\""))
+                    .unwrap(),
+            );
+
+            assert_eq!(call(&app, "/slow").await.0, StatusCode::OK);
+            let reply = send(&app, request(Method::POST, "/echo", Some(&"a".repeat(32)))).await;
+            assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_endpoints_own_limits_beat_the_applications() {
+            use crate::endpoint::EndpointExt as _;
+
+            async fn slow() -> &'static str {
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                "late"
+            }
+
+            let app = axum::Router::from(
+                Router::new()
+                    .route("/slow", slow.timeout(Duration::from_secs(300)))
+                    .route(
+                        "/shared",
+                        slow.limits(Limits::new().timeout(Duration::from_secs(1))),
+                    )
+                    .limits(Limits::new().timeout(Duration::from_secs(5))),
+            );
+
+            assert_eq!(call(&app, "/slow").await.0, StatusCode::OK);
+            let started = tokio::time::Instant::now();
+            assert_eq!(call(&app, "/shared").await.0, StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(started.elapsed(), Duration::from_secs(1));
+        }
+
+        #[test]
+        #[should_panic(expected = "a merged router has application settings")]
+        fn application_limits_belong_to_the_outermost_router() {
+            let _ = Router::<()>::new().merge(Router::new().limits(Limits::new()));
         }
 
         #[test]

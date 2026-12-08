@@ -31,6 +31,7 @@
 //! [`BatchLayer::name`](crate::batch::BatchLayer::name) outside HTTP.
 
 use std::convert::Infallible;
+use std::fmt;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -322,7 +323,7 @@ impl Drop for Decrement {
 ///     .layer(TelemetryLayer::new());
 /// ```
 ///
-/// [`layers`](crate::middleware::layers) adds it with a panic handler.
+/// [`Layers`](crate::middleware::Layers) adds it with a panic handler.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TelemetryLayer;
 
@@ -334,8 +335,31 @@ impl TelemetryLayer {
     }
 }
 
-/// The service a [`TelemetryLayer`] wraps around a route.
-pub type Telemetry = BoxCloneSyncService<Request, Response, Infallible>;
+/// The service of a [`TelemetryLayer`], recording each request it handles.
+#[derive(Clone)]
+pub struct Telemetry {
+    inner: BoxCloneSyncService<Request, Response, Infallible>,
+}
+
+impl fmt::Debug for Telemetry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Telemetry").finish_non_exhaustive()
+    }
+}
+
+impl Service<Request> for Telemetry {
+    type Error = Infallible;
+    type Future = <BoxCloneSyncService<Request, Response, Infallible> as Service<Request>>::Future;
+    type Response = Response;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Request) -> Self::Future {
+        self.inner.call(request)
+    }
+}
 
 impl<S, B> Layer<S> for TelemetryLayer
 where
@@ -361,7 +385,9 @@ where
             .layer(axum::middleware::from_fn(record_http_metrics))
             .map_response(|response: axum::http::Response<B>| response.map(Body::new))
             .service(inner);
-        BoxCloneSyncService::new(service)
+        Telemetry {
+            inner: BoxCloneSyncService::new(service),
+        }
     }
 }
 
@@ -459,7 +485,7 @@ mod tests {
 
     /// The application, with the usual layers.
     fn app(router: Router) -> axum::Router {
-        router.layer(crate::middleware::layers()).into()
+        router.layer(crate::middleware::Layers::new()).into()
     }
 
     #[tokio::test]

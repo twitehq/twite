@@ -25,21 +25,75 @@ pub const MIB: usize = 1 << 20;
 /// A gibibyte, 1024 MiB, for sizes such as `2 * GIB`.
 pub const GIB: usize = 1 << 30;
 
-/// The limits an endpoint sets. Limits left unset keep the application's.
+/// A timeout, a body size limit and a concurrency limit, each optional.
+///
+/// An endpoint's limits apply to it alone, and the outermost router's, set
+/// with [`Router::limits`](crate::Router::limits), to the whole application.
+/// Limits left unset keep the ones around them:
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use twite_runtime::Router;
+/// use twite_runtime::endpoint::{EndpointExt as _, Limits, MIB};
+///
+/// async fn transcribe(audio: axum::body::Bytes) -> String {
+///     audio.len().to_string()
+/// }
+///
+/// let app: Router = Router::new()
+///     .route("/transcribe", transcribe.max_body_size(100 * MIB))
+///     .limits(
+///         Limits::new()
+///             .timeout(Duration::from_secs(30))
+///             .max_concurrency(256),
+///     );
+/// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Limits {
+#[must_use]
+pub struct Limits {
     pub(crate) timeout: Option<Duration>,
     pub(crate) max_body_size: Option<usize>,
     pub(crate) max_concurrency: Option<NonZeroUsize>,
 }
 
 impl Limits {
-    pub(crate) const fn new() -> Self {
+    /// No limits: each keeps the one around it.
+    pub const fn new() -> Self {
         Self {
             timeout: None,
             max_body_size: None,
             max_concurrency: None,
         }
+    }
+
+    /// Sets how long a request may take before it is answered with a
+    /// [`Timeout`](ErrorKind::Timeout) error. The time counts until the
+    /// response starts, so a streamed body may take longer.
+    pub const fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Sets the largest request body accepted, in bytes.
+    pub const fn max_body_size(mut self, bytes: usize) -> Self {
+        self.max_body_size = Some(bytes);
+        self
+    }
+
+    /// Sets how many requests may be handled at once: by the endpoint, or by
+    /// the whole application. Requests over the limit are answered at once
+    /// with an [`Overloaded`](ErrorKind::Overloaded) error, not queued.
+    ///
+    /// # Panics
+    ///
+    /// If `max_concurrency` is 0, which would reject every request.
+    pub const fn max_concurrency(mut self, max_concurrency: usize) -> Self {
+        let Some(max_concurrency) = NonZeroUsize::new(max_concurrency) else {
+            panic!("at least one request must be allowed at once");
+        };
+        self.max_concurrency = Some(max_concurrency);
+        self
     }
 
     /// These limits, with `inner`'s where these set none.
