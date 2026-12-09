@@ -539,12 +539,12 @@ mod tests {
     async fn streamed_requests_are_measured_until_the_body_ends() {
         use futures_util::StreamExt as _;
 
-        async fn slow() -> twite_core::Result<crate::response::Ndjson> {
+        async fn slow() -> twite_core::Result<crate::response::ndjson::Ndjson<i32>> {
             let items = futures_util::stream::iter([1, 2]).then(|n| async move {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 Ok::<_, Error>(n)
             });
-            crate::response::Ndjson::new(items).await
+            crate::response::ndjson::Ndjson::new(items).await
         }
         install_metrics();
         let app = app(Router::new().route("/telemetry/stream", slow));

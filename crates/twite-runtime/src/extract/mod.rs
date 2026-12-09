@@ -87,14 +87,18 @@
 
 mod model;
 
+use aide::generate::GenContext;
+use aide::openapi::{self as spec, Operation, StatusCode};
 use axum::extract::{FromRequest, FromRequestParts};
 use axum::http::HeaderValue;
 use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
+use schemars::JsonSchema;
 use serde::Serialize;
 use twite_core::Error;
 
 pub use self::model::{MODEL_FAILED, MODEL_LOADING, Model, ModelHandle};
+use crate::openapi::{self, OperationInput, OperationOutput};
 
 /// Implements the traits every extractor wrapper shares: `Deref`, `DerefMut`
 /// and `From` the inner value.
@@ -176,6 +180,90 @@ wrapper!(Path);
 pub struct Query<T>(pub T);
 
 wrapper!(Query);
+
+/// A JSON body of `T`'s schema; bodies that do not parse are documented as
+/// errors.
+impl<T: JsonSchema> OperationInput for Json<T> {
+    fn operation_input(ctx: &mut GenContext, operation: &mut Operation) {
+        <axum::Json<T> as OperationInput>::operation_input(ctx, operation);
+    }
+
+    fn inferred_early_responses(
+        ctx: &mut GenContext,
+        _: &mut Operation,
+    ) -> Vec<(Option<StatusCode>, spec::Response)> {
+        vec![
+            (
+                Some(StatusCode::Code(400)),
+                openapi::error_response(ctx, "The body is not valid JSON."),
+            ),
+            (
+                Some(StatusCode::Code(415)),
+                openapi::error_response(ctx, "The body is not `application/json`."),
+            ),
+            (
+                Some(StatusCode::Code(422)),
+                openapi::error_response(ctx, "The body does not match its schema."),
+            ),
+        ]
+    }
+}
+
+/// A `200 OK` JSON response of `T`'s schema.
+impl<T: JsonSchema> OperationOutput for Json<T> {
+    type Inner = T;
+
+    fn operation_response(
+        ctx: &mut GenContext,
+        operation: &mut Operation,
+    ) -> Option<spec::Response> {
+        <axum::Json<T> as OperationOutput>::operation_response(ctx, operation)
+    }
+
+    fn inferred_responses(
+        ctx: &mut GenContext,
+        operation: &mut Operation,
+    ) -> Vec<(Option<StatusCode>, spec::Response)> {
+        Self::operation_response(ctx, operation)
+            .map(|response| (Some(StatusCode::Code(200)), response))
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Path parameters, the properties of `T`'s schema.
+impl<T: JsonSchema> OperationInput for Path<T> {
+    fn operation_input(ctx: &mut GenContext, operation: &mut Operation) {
+        <axum::extract::Path<T> as OperationInput>::operation_input(ctx, operation);
+    }
+
+    fn inferred_early_responses(
+        ctx: &mut GenContext,
+        _: &mut Operation,
+    ) -> Vec<(Option<StatusCode>, spec::Response)> {
+        vec![(
+            Some(StatusCode::Code(400)),
+            openapi::error_response(ctx, "A path parameter does not parse."),
+        )]
+    }
+}
+
+/// Query parameters, the properties of `T`'s schema.
+impl<T: JsonSchema> OperationInput for Query<T> {
+    fn operation_input(ctx: &mut GenContext, operation: &mut Operation) {
+        <axum::extract::Query<T> as OperationInput>::operation_input(ctx, operation);
+    }
+
+    fn inferred_early_responses(
+        ctx: &mut GenContext,
+        _: &mut Operation,
+    ) -> Vec<(Option<StatusCode>, spec::Response)> {
+        vec![(
+            Some(StatusCode::Code(400)),
+            openapi::error_response(ctx, "The query does not parse."),
+        )]
+    }
+}
 
 #[cfg(test)]
 mod tests {

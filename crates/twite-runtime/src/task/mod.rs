@@ -87,6 +87,7 @@
 //! [`Router::tasks`](crate::Router::tasks); converting it into the
 //! application sets them up, and picks up the tasks a durable store kept.
 
+mod openapi;
 mod status;
 pub mod store;
 mod tasks;
@@ -106,6 +107,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get, post};
 use axum::{Json, RequestExt as _};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tower::ServiceExt as _;
@@ -173,10 +175,14 @@ where
         if let Some(extra) = inner.extra {
             routes = routes.merge(extra);
         }
+        let (operation, mut extra_operations) = self::openapi::operations(path, &inner.operation);
+        extra_operations.extend(inner.extra_operations);
         EndpointRoutes {
             handler: post(TaskRun(inner.handler)),
             limits: inner.limits,
+            operation,
             extra: Some(routes),
+            extra_operations,
         }
     }
 }
@@ -481,7 +487,7 @@ fn split_last(path: &str, count: usize) -> (&str, Vec<&str>) {
 }
 
 /// The query of `GET .../tasks/{task_id}`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct StatusQuery {
     /// How many seconds to wait for the task to finish.
     wait: Option<u64>,

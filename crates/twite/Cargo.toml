@@ -21,10 +21,13 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["prometheus", "multipart", "macros"]
+default = ["prometheus", "scalar", "multipart", "macros"]
 
 # `telemetry::Prometheus`, which serves metrics at `/metrics`
 prometheus = ["twite-runtime/prometheus"]
+
+# A page to browse the OpenAPI document, at `/docs`: Scalar, built in
+scalar = ["twite-runtime/scalar"]
 
 # `extract::Multipart`, `File` and `TempFile`, for uploads
 multipart = ["twite-runtime/multipart"]

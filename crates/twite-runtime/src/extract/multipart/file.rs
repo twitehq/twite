@@ -3,15 +3,19 @@
 use std::fmt;
 use std::path::Path;
 
+use aide::generate::GenContext;
+use aide::openapi::{MediaType, Operation, ReferenceOr, RequestBody, SchemaObject};
 use axum::RequestExt as _;
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Request};
 use futures_util::StreamExt as _;
+use schemars::{Schema, SchemaGenerator};
 use tempfile::{NamedTempFile, TempPath};
 use tokio::io::AsyncWriteExt as _;
 use twite_core::{Error, Result};
 
 use super::{Field, FromField, check_content_type, content_type};
+use crate::openapi::OperationInput;
 
 /// An uploaded file, read into memory, with its name and content type.
 ///
@@ -116,6 +120,17 @@ impl FromField for File {
             data: field.bytes().await?,
         })
     }
+
+    fn schema(_: &mut SchemaGenerator) -> Schema {
+        super::binary()
+    }
+}
+
+/// A whole body of any content type.
+impl OperationInput for File {
+    fn operation_input(_: &mut GenContext, operation: &mut Operation) {
+        binary_body(operation);
+    }
 }
 
 impl<S: Send + Sync> FromRequest<S> for File {
@@ -219,6 +234,37 @@ impl FromField for TempFile {
         }
         writer.finish(meta).await
     }
+
+    fn schema(_: &mut SchemaGenerator) -> Schema {
+        super::binary()
+    }
+}
+
+/// A whole body of any content type.
+impl OperationInput for TempFile {
+    fn operation_input(_: &mut GenContext, operation: &mut Operation) {
+        binary_body(operation);
+    }
+}
+
+/// Sets a request body of binary content, of any content type.
+fn binary_body(operation: &mut Operation) {
+    let mut body = RequestBody {
+        required: true,
+        ..RequestBody::default()
+    };
+    body.content.insert(
+        "*/*".to_owned(),
+        MediaType {
+            schema: Some(SchemaObject {
+                json_schema: super::binary(),
+                example: None,
+                external_docs: None,
+            }),
+            ..MediaType::default()
+        },
+    );
+    operation.request_body = Some(ReferenceOr::Item(body));
 }
 
 impl<S: Send + Sync> FromRequest<S> for TempFile {

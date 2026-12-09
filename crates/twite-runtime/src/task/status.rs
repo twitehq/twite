@@ -4,6 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use jiff::Timestamp;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// The code of errors for task ids that do not exist, or have expired.
@@ -39,7 +40,17 @@ pub const TASK_RESULT_TOO_LARGE: &str = "task_result_too_large";
 pub const IDEMPOTENCY_KEY_REUSED: &str = "idempotency_key_reused";
 
 /// Where a task is in its life: pending, running, or finished.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema
+)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum TaskStatus {
@@ -112,7 +123,7 @@ impl std::error::Error for UnknownStatus {}
 
 /// A task's status and timestamps, as `GET {endpoint}/tasks/{id}` returns
 /// them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]
 pub struct TaskInfo {
     /// The task's id.
@@ -121,17 +132,37 @@ pub struct TaskInfo {
     pub status: TaskStatus,
     /// When the task was submitted. Serialized in RFC 3339, as every
     /// timestamp here.
+    #[schemars(with = "Rfc3339")]
     pub created_at: Timestamp,
     /// When its handler started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Rfc3339>")]
     pub started_at: Option<Timestamp>,
     /// When it finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Rfc3339>")]
     pub finished_at: Option<Timestamp>,
     /// The task this one retries, for a task made with
     /// `POST {endpoint}/tasks/{id}/retry`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_of: Option<String>,
+}
+
+/// A timestamp's schema: an RFC 3339 string.
+struct Rfc3339;
+
+impl JsonSchema for Rfc3339 {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Rfc3339".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type": "string", "format": "date-time"})
+    }
 }
 
 #[cfg(test)]

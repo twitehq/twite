@@ -30,6 +30,7 @@ batching, background tasks, health probes and metrics, built on axum.
 - **Any model**: bring your own inference code, such as ONNX Runtime through `ort` or Candle, for LLMs and non-LLM models alike; models load in the background.
 - **Background tasks**: long-running endpoints answer at once, and clients follow, wait for, cancel or retry their tasks; with `twite-sqlite`, tasks survive restarts.
 - **Streaming and uploads**: Server-Sent Events and newline-delimited JSON responses, and multipart uploads read into typed structs.
+- **OpenAPI**: an OpenAPI 3.1 document made from the endpoints' types, with no annotations, and a page to browse it.
 - **Limits per endpoint**: a timeout, a body size limit and a concurrency limit each, overridable from configuration.
 - **Observability**: liveness and readiness probes, Prometheus metrics and structured logs.
 

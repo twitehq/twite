@@ -3,9 +3,10 @@
 use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::Extension;
+use axum::body::Bytes;
 use axum::extract::Request;
 use axum::response::IntoResponse;
 use axum::routing::Route;
@@ -15,6 +16,7 @@ use tower::{Layer, Service, ServiceExt as _};
 use crate::config::{Config, ConfigError, RouterConfig, ServerConfig};
 use crate::endpoint::{self, Defaults, EndpointRoutes, IntoEndpoint, Limits, ServerLimits};
 use crate::handler;
+use crate::openapi::{self, Documented, OpenApi};
 use crate::task::Tasks;
 
 /// The endpoints of a twite service, and the application they make.
@@ -88,22 +90,32 @@ pub struct Router<S = ()> {
     /// The paths of the routes outside the application's limits: the health
     /// probes and metrics.
     unlimited: BTreeSet<String>,
+    /// The operations of the endpoints and their routes, for the OpenAPI
+    /// document.
+    operations: Vec<Documented>,
     /// The application's settings, which only the outermost router has.
     app: AppSettings,
 }
 
 /// The settings of the application a router is the outermost router of: see
-/// [`Router::tasks`], [`Router::limits`] and [`Router::config`].
+/// [`Router::tasks`], [`Router::limits`], [`Router::config`] and
+/// [`Router::openapi`].
 #[derive(Clone, Default)]
 pub(crate) struct AppSettings {
     pub(crate) tasks: Option<Tasks>,
     pub(crate) limits: Option<Limits>,
     pub(crate) config: Option<Arc<RouterConfig>>,
+    /// The document's settings, and where its routes read it once it is
+    /// built.
+    pub(crate) openapi: Option<(OpenApi, Arc<OnceLock<Bytes>>)>,
 }
 
 impl AppSettings {
     fn is_set(&self) -> bool {
-        self.tasks.is_some() || self.limits.is_some() || self.config.is_some()
+        self.tasks.is_some()
+            || self.limits.is_some()
+            || self.config.is_some()
+            || self.openapi.is_some()
     }
 }
 
@@ -118,6 +130,7 @@ where
             endpoints: BTreeSet::new(),
             opaque: false,
             unlimited: BTreeSet::new(),
+            operations: Vec::new(),
             app: AppSettings::default(),
         }
     }
@@ -159,6 +172,22 @@ where
         Ok(self)
     }
 
+    /// Serves the application's [OpenAPI document](crate::openapi), of its
+    /// endpoints and their routes, at `/openapi.json`. An application
+    /// setting: see [`merge`](Self::merge).
+    ///
+    /// Its routes are added now, so layers added after, such as
+    /// authentication, apply to them; the document is made when the
+    /// application is built, of every endpoint by then. Like the health probes
+    /// and metrics, they are outside the application's limits.
+    pub fn openapi(mut self, openapi: OpenApi) -> Self {
+        let document = Arc::new(OnceLock::new());
+        let routes = openapi.routes(Arc::clone(&document));
+        self.unlimited.extend(openapi.paths().map(str::to_owned));
+        self.app.openapi = Some((openapi, document));
+        self.map(|router| router.merge(routes))
+    }
+
     /// Adds an endpoint, a handler function or an
     /// [`Endpoint`](crate::endpoint::Endpoint): it answers `POST` requests to
     /// `path`, within its limits, and brings the routes that come with it,
@@ -174,10 +203,18 @@ where
         let EndpointRoutes {
             handler,
             limits,
+            operation,
             extra,
+            extra_operations,
         } = endpoint.into_routes(path);
         let handler = endpoint::limits_layer(handler, limits);
         self.endpoints.insert(path.to_owned());
+        self.operations.push(operation.map(openapi::limit_errors));
+        self.operations.extend(
+            extra_operations
+                .into_iter()
+                .map(|operation| operation.map(openapi::busy_errors)),
+        );
         self.map(|router| {
             let router = router.route(path, handler);
             match extra {
@@ -195,16 +232,17 @@ where
     ///
     /// As in axum, if both routers have a route at the same path; and if the
     /// other router has application settings, [`tasks`](Self::tasks),
-    /// [`limits`](Self::limits) or [`config`](Self::config), which belong to
-    /// the outermost router.
+    /// [`limits`](Self::limits), [`config`](Self::config) or
+    /// [`openapi`](Self::openapi), which belong to the outermost router.
     pub fn merge(mut self, other: impl Into<Self>) -> Self {
         let other = other.into();
         assert!(
             !other.app.is_set(),
-            "a merged router has application settings: set tasks, limits and config on the \
-             outermost router"
+            "a merged router has application settings: set tasks, limits, config and openapi on \
+             the outermost router"
         );
         self.endpoints.extend(other.endpoints);
+        self.operations.extend(other.operations);
         self.unlimited.extend(other.unlimited);
         self.opaque |= other.opaque;
         let routes = other.inner.reset_fallback();
@@ -222,8 +260,14 @@ where
         let nested = router.into();
         assert!(
             !nested.app.is_set(),
-            "a nested router has application settings: set tasks, limits and config on the \
-             outermost router"
+            "a nested router has application settings: set tasks, limits, config and openapi on \
+             the outermost router"
+        );
+        self.operations.extend(
+            nested
+                .operations
+                .into_iter()
+                .map(|operation| operation.nest(path)),
         );
         self.unlimited.extend(
             nested
@@ -265,6 +309,7 @@ where
             endpoints: self.endpoints,
             opaque: self.opaque,
             unlimited: self.unlimited,
+            operations: self.operations,
             app: self.app,
         }
     }
@@ -295,7 +340,7 @@ where
 
 /// The path of a route at `inner` in a router nested at `prefix`, as axum
 /// matches it.
-fn nested_path(prefix: &str, inner: &str) -> String {
+pub(crate) fn nested_path(prefix: &str, inner: &str) -> String {
     if prefix.ends_with('/') {
         format!("{prefix}{}", inner.trim_start_matches('/'))
     } else if inner == "/" {
@@ -319,6 +364,7 @@ impl Router {
             endpoints,
             opaque,
             unlimited,
+            operations,
             app,
         } = self;
         // Only endpoints read their `[routes]` settings; an axum router's
@@ -336,6 +382,11 @@ impl Router {
             );
         }
         let tasks = app.tasks.unwrap_or_default();
+
+        if let Some((openapi, document)) = &app.openapi {
+            // Set only here, once: the router is built once.
+            let _ = document.set(openapi.finish(operations));
+        }
 
         // Endpoints enforce their own limits, with these where they set none;
         // the application enforces these on its other routes, and its
@@ -421,6 +472,7 @@ where
             endpoints: BTreeSet::new(),
             opaque: true,
             unlimited: BTreeSet::new(),
+            operations: Vec::new(),
             app: AppSettings::default(),
         }
     }

@@ -23,6 +23,7 @@ use super::schedule::{Adaptive, Fixed, Schedule, ScheduleExt as _, WarmUp};
 use crate::config::RouterConfig;
 use crate::endpoint::{Endpoint, EndpointRoutes, IntoEndpoint};
 use crate::extract::{Model, ModelHandle};
+use crate::openapi::{Documented, OperationInput, OperationOutput};
 
 /// Turns a batch function into an endpoint that takes one request at a time.
 ///
@@ -254,17 +255,22 @@ impl<F, T> fmt::Debug for Batched<F, T> {
 #[derive(Debug)]
 pub struct BatchEndpoint<M, T>(PhantomData<fn() -> (M, T)>);
 
+/// A batch endpoint is documented as one item's request and response: each
+/// request is one item.
 impl<F, T, S, M> IntoEndpoint<BatchEndpoint<M, T>, S> for Batched<F, T>
 where
     F: BatchFn<T, S>,
-    F::Input: FromRequest<S, M>,
-    F::Output: IntoResponse,
+    F::Input: FromRequest<S, M> + OperationInput,
+    F::Output: IntoResponse + OperationOutput,
     S: Clone + Send + Sync + 'static,
     T: 'static,
     M: 'static,
 {
-    fn into_routes(self, _: &str) -> EndpointRoutes<S> {
-        EndpointRoutes::handler(post(BatchHandler(self)))
+    fn into_routes(self, path: &str) -> EndpointRoutes<S> {
+        EndpointRoutes::handler(
+            post(BatchHandler(self)),
+            Documented::post::<F::Input, F::Output>(path),
+        )
     }
 }
 

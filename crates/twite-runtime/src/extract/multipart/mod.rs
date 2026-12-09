@@ -6,13 +6,14 @@
 //! [`FromMultipart`], usually derived:
 //!
 //! ```
+//! use schemars::JsonSchema;
 //! use serde::Deserialize;
 //! use twite_runtime::extract::Json;
 //! use twite_runtime::extract::multipart::{
 //!     File, FromMultipart, Multipart, TempFile,
 //! };
 //!
-//! #[derive(Deserialize)]
+//! #[derive(Deserialize, JsonSchema)]
 //! struct Options {
 //!     timestamps: bool,
 //! }
@@ -39,6 +40,11 @@
 //! [`Json`], and a file as a [`File`], in memory, or a
 //! [`TempFile`], on disk. An `Option` field may be missing, and a `Vec` field
 //! collects every part of its name. Parts the type does not name are ignored.
+//!
+//! The derive also gives the form's schema in the
+//! [OpenAPI document](crate::openapi): an object of its parts, each of its
+//! field's [`FromField::schema`], files as binary strings, and a [`Json`]
+//! part of its type's schema, which derives [`schemars::JsonSchema`].
 //!
 //! # Attributes
 //!
@@ -80,10 +86,13 @@ mod file;
 use std::fmt::{self, Display};
 use std::str::FromStr;
 
+use aide::generate::GenContext;
+use aide::openapi::{self as spec, MediaType, Operation, RequestBody, SchemaObject, StatusCode};
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Request};
 use axum::http::HeaderMap;
 use axum::http::header::CONTENT_TYPE;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::DeserializeOwned;
 use twite_core::{Error, Result};
 /// Derives [`FromMultipart`] for a struct; see the
@@ -94,6 +103,7 @@ pub use twite_macros::FromMultipart;
 
 pub use self::file::{File, TempFile};
 use crate::extract::Json;
+use crate::openapi::{self, OperationInput};
 
 /// The code of errors for a field that is missing.
 pub const MISSING_FIELD: &str = "missing_field";
@@ -132,11 +142,66 @@ where
     }
 }
 
+/// A `multipart/form-data` body of `T`'s [schema](FromMultipart::schema).
+impl<T: FromMultipart> OperationInput for Multipart<T> {
+    fn operation_input(ctx: &mut GenContext, operation: &mut Operation) {
+        let mut body = RequestBody {
+            required: true,
+            ..RequestBody::default()
+        };
+        body.content.insert(
+            "multipart/form-data".to_owned(),
+            MediaType {
+                schema: Some(SchemaObject {
+                    json_schema: T::schema(&mut ctx.schema),
+                    example: None,
+                    external_docs: None,
+                }),
+                ..MediaType::default()
+            },
+        );
+        operation.request_body = Some(spec::ReferenceOr::Item(body));
+    }
+
+    fn inferred_early_responses(
+        ctx: &mut GenContext,
+        _: &mut Operation,
+    ) -> Vec<(Option<StatusCode>, spec::Response)> {
+        vec![
+            (
+                Some(StatusCode::Code(400)),
+                openapi::error_response(ctx, "The body is not a valid multipart form."),
+            ),
+            (
+                Some(StatusCode::Code(415)),
+                openapi::error_response(
+                    ctx,
+                    "The body, or a part, does not have an accepted content type.",
+                ),
+            ),
+            (
+                Some(StatusCode::Code(422)),
+                openapi::error_response(
+                    ctx,
+                    "A part is missing, unexpected, sent twice, or invalid.",
+                ),
+            ),
+        ]
+    }
+}
+
 /// A type read from a multipart form; derive it with
 /// [`FromMultipart`](macro@FromMultipart).
 pub trait FromMultipart: Sized + Send {
     /// Reads the form's parts.
     fn from_multipart(fields: Fields) -> impl Future<Output = Result<Self>> + Send;
+
+    /// The form's schema in the OpenAPI document: an object whose properties
+    /// are its parts. Any object unless implemented.
+    fn schema(generator: &mut SchemaGenerator) -> Schema {
+        let _ = generator;
+        json_schema!({"type": "object"})
+    }
 }
 
 /// The parts of a multipart form, read by hand with `Multipart<Fields>`.
@@ -377,11 +442,22 @@ impl fmt::Debug for Field<'_> {
 pub trait FromField: Sized + Send {
     /// Reads the part.
     fn from_field(field: Field<'_>) -> impl Future<Output = Result<Self>> + Send;
+
+    /// The part's schema in the OpenAPI document. Any value unless
+    /// implemented.
+    fn schema(generator: &mut SchemaGenerator) -> Schema {
+        let _ = generator;
+        json_schema!({})
+    }
 }
 
 impl FromField for String {
     async fn from_field(field: Field<'_>) -> Result<Self> {
         field.text().await
+    }
+
+    fn schema(generator: &mut SchemaGenerator) -> Schema {
+        generator.subschema_for::<Self>()
     }
 }
 
@@ -389,12 +465,25 @@ impl FromField for Bytes {
     async fn from_field(field: Field<'_>) -> Result<Self> {
         field.bytes().await
     }
+
+    fn schema(_: &mut SchemaGenerator) -> Schema {
+        binary()
+    }
 }
 
-impl<T: DeserializeOwned + Send> FromField for Json<T> {
+impl<T: DeserializeOwned + JsonSchema + Send> FromField for Json<T> {
     async fn from_field(field: Field<'_>) -> Result<Self> {
         field.json().await.map(Json)
     }
+
+    fn schema(generator: &mut SchemaGenerator) -> Schema {
+        generator.subschema_for::<T>()
+    }
+}
+
+/// The schema of binary content, such as a file.
+fn binary() -> Schema {
+    json_schema!({"type": "string", "format": "binary"})
 }
 
 /// Implements [`FromField`] by parsing the part's text.
@@ -403,6 +492,10 @@ macro_rules! from_text {
         impl FromField for $ty {
             async fn from_field(field: Field<'_>) -> Result<Self> {
                 field.parse().await
+            }
+
+            fn schema(generator: &mut SchemaGenerator) -> Schema {
+                generator.subschema_for::<Self>()
             }
         }
     )*};
@@ -415,10 +508,44 @@ from_text!(
 /// Support for the derive macro; not part of the API.
 #[doc(hidden)]
 pub mod __private {
+    pub use schemars::{Schema, SchemaGenerator};
     pub use twite_core::Result;
 
     use super::{DUPLICATE_FIELD, Error, MISSING_FIELD, UNKNOWN_FIELD};
     pub use super::{Field, Fields, FromField, FromMultipart};
+
+    /// A part of a form's schema.
+    pub struct Part {
+        pub name: &'static str,
+        pub schema: Schema,
+        /// Whether the form must have it.
+        pub required: bool,
+        /// Whether it may be sent more than once, for a `Vec`.
+        pub repeated: bool,
+    }
+
+    /// The schema of a form of `parts`.
+    #[must_use]
+    pub fn form(parts: Vec<Part>) -> Schema {
+        let mut properties = serde_json::Map::new();
+        let mut required = Vec::new();
+        for part in parts {
+            if part.required {
+                required.push(part.name);
+            }
+            let schema = if part.repeated {
+                schemars::json_schema!({"type": "array", "items": part.schema})
+            } else {
+                part.schema
+            };
+            properties.insert(part.name.to_owned(), schema.to_value());
+        }
+        schemars::json_schema!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+        })
+    }
 
     #[must_use]
     pub fn missing(name: &str) -> Error {
@@ -571,7 +698,7 @@ mod tests {
             UNKNOWN_FIELD,
         };
 
-        #[derive(Debug, Deserialize)]
+        #[derive(Debug, Deserialize, schemars::JsonSchema)]
         struct Options {
             timestamps: bool,
         }

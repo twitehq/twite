@@ -66,6 +66,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::time::Duration;
 
+use aide::operation::OperationHandler;
 use axum::handler::Handler;
 use axum::routing::{MethodRouter, post};
 
@@ -74,6 +75,7 @@ pub(crate) use self::limits::{
     is_too_large,
 };
 pub use self::limits::{GIB, KIB, Limits, MIB};
+use crate::openapi::{Documented, OperationInput, OperationOutput};
 
 /// An endpoint with settings: a [`batch`](crate::batch::batch), a
 /// [`task`](crate::task::task), or a limited handler.
@@ -89,22 +91,54 @@ pub use self::limits::{GIB, KIB, Limits, MIB};
 pub struct Endpoint<K> {
     pub(crate) kind: K,
     limits: Limits,
+    text: Text,
+}
+
+/// The text of an endpoint's operation in the OpenAPI document.
+#[derive(Debug, Clone, Default)]
+struct Text {
+    summary: Option<String>,
+    description: Option<String>,
+    tags: Vec<String>,
 }
 
 impl<K> Endpoint<K> {
-    pub(crate) const fn new(kind: K) -> Self {
+    pub(crate) fn new(kind: K) -> Self {
         Self {
             kind,
             limits: Limits::new(),
+            text: Text::default(),
         }
     }
 
-    /// Changes the endpoint's kind, keeping its limits.
+    /// Changes the endpoint's kind, keeping its settings.
     pub(crate) fn map<K2>(self, change: impl FnOnce(K) -> K2) -> Endpoint<K2> {
         Endpoint {
             kind: change(self.kind),
             limits: self.limits,
+            text: self.text,
         }
+    }
+
+    /// Sets the summary of the endpoint's operation in the
+    /// [OpenAPI document](crate::openapi), a short line.
+    pub fn summary(mut self, summary: impl Into<String>) -> Self {
+        self.text.summary = Some(summary.into());
+        self
+    }
+
+    /// Sets the description of the endpoint's operation in the
+    /// [OpenAPI document](crate::openapi), which may use Markdown.
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.text.description = Some(description.into());
+        self
+    }
+
+    /// Adds a tag to the endpoint's operation in the
+    /// [OpenAPI document](crate::openapi), which groups operations.
+    pub fn tag(mut self, tag: impl Into<String>) -> Self {
+        self.text.tags.push(tag.into());
+        self
     }
 
     /// Sets how long a request may take before it is answered with a
@@ -154,7 +188,8 @@ impl<K> fmt::Debug for Endpoint<K> {
     }
 }
 
-/// Sets the limits of a handler function, such as `classify.timeout(..)`.
+/// Sets the limits and text of a handler function, as in
+/// `classify.timeout(..)`.
 ///
 /// It makes the function an [`Endpoint`]. See the [module documentation](self).
 ///
@@ -184,6 +219,21 @@ pub trait EndpointExt: Sized {
     fn limits(self, limits: Limits) -> Endpoint<Self> {
         Endpoint::new(self).limits(limits)
     }
+
+    /// See [`Endpoint::summary`].
+    fn summary(self, summary: impl Into<String>) -> Endpoint<Self> {
+        Endpoint::new(self).summary(summary)
+    }
+
+    /// See [`Endpoint::description`].
+    fn description(self, description: impl Into<String>) -> Endpoint<Self> {
+        Endpoint::new(self).description(description)
+    }
+
+    /// See [`Endpoint::tag`].
+    fn tag(self, tag: impl Into<String>) -> Endpoint<Self> {
+        Endpoint::new(self).tag(tag)
+    }
 }
 
 impl<H: Clone + Send + 'static> EndpointExt for H {}
@@ -195,12 +245,19 @@ impl<H: Clone + Send + 'static> EndpointExt for H {}
 /// handlers too but are not endpoints; route by method with an [`axum::Router`]
 /// in [`Router::merge`](crate::Router::merge).
 ///
+/// Every endpoint is documented in the application's
+/// [OpenAPI document](crate::openapi), from its types: a handler's arguments
+/// implement [`OperationInput`] and its response [`OperationOutput`].
+///
 /// `M` tells apart the kinds of endpoint it is implemented for; it is
 /// inferred.
 #[diagnostic::on_unimplemented(
     message = "this cannot be an endpoint",
     label = "an endpoint is a handler function or an `Endpoint`, not a method router",
-    note = "endpoints answer POST; for other methods, merge an `axum::Router` with `Router::merge`"
+    note = "endpoints answer POST; for other methods, merge an `axum::Router` with `Router::merge`",
+    note = "every argument of a handler implements `openapi::OperationInput`, and its response \
+            `openapi::OperationOutput`, so that it is documented: JSON types derive \
+            `schemars::JsonSchema`, and a response is a concrete type, not `impl IntoResponse`"
 )]
 pub trait IntoEndpoint<M, S>: Sized {
     /// The endpoint's routes, for an endpoint at `path`.
@@ -208,37 +265,53 @@ pub trait IntoEndpoint<M, S>: Sized {
     fn into_routes(self, path: &str) -> EndpointRoutes<S>;
 }
 
-/// What an endpoint makes of itself at a path: its handler, its limits, and
-/// the routes that come with it.
+/// What an endpoint makes of itself at a path: its handler, its limits, the
+/// routes that come with it, and their operations in the OpenAPI document.
 #[doc(hidden)]
-#[derive(Debug)]
 pub struct EndpointRoutes<S> {
     pub(crate) handler: MethodRouter<S>,
     pub(crate) limits: Limits,
+    /// The handler's operation.
+    pub(crate) operation: Documented,
     /// Routes that come with it, such as a task's.
     pub(crate) extra: Option<axum::Router<S>>,
+    /// The operations of the routes that come with it.
+    pub(crate) extra_operations: Vec<Documented>,
 }
 
 impl<S> EndpointRoutes<S> {
     /// The routes of an endpoint that is only a handler.
-    pub(crate) fn handler(handler: MethodRouter<S>) -> Self {
+    pub(crate) fn handler(handler: MethodRouter<S>, operation: Documented) -> Self {
         Self {
             handler,
             limits: Limits::new(),
+            operation,
             extra: None,
+            extra_operations: Vec::new(),
         }
     }
 }
 
-/// A handler function is an endpoint.
-impl<H, T, S> IntoEndpoint<T, S> for H
+impl<S> fmt::Debug for EndpointRoutes<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EndpointRoutes")
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A handler function is an endpoint, documented from its argument and
+/// return types.
+impl<H, T, I, O, S> IntoEndpoint<(T, I, O), S> for H
 where
-    H: Handler<T, S>,
+    H: Handler<T, S> + OperationHandler<I, O>,
     T: HandlerMarker + 'static,
+    I: OperationInput + 'static,
+    O: OperationOutput + 'static,
     S: Clone + Send + Sync + 'static,
 {
-    fn into_routes(self, _: &str) -> EndpointRoutes<S> {
-        EndpointRoutes::handler(post(self))
+    fn into_routes(self, path: &str) -> EndpointRoutes<S> {
+        EndpointRoutes::handler(post(self), Documented::post::<I, O>(path))
     }
 }
 
@@ -254,6 +327,16 @@ where
     fn into_routes(self, path: &str) -> EndpointRoutes<S> {
         let mut routes = self.kind.into_routes(path);
         routes.limits = self.limits.over(routes.limits);
+        let text = self.text;
+        routes.operation = routes.operation.map(move |_, operation| {
+            if text.summary.is_some() {
+                operation.summary.clone_from(&text.summary);
+            }
+            if text.description.is_some() {
+                operation.description.clone_from(&text.description);
+            }
+            operation.tags.extend(text.tags.iter().cloned());
+        });
         routes
     }
 }

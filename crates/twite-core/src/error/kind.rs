@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 /// [`Error`]: crate::Error
 /// [`code`]: crate::Error::code
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ErrorKind {

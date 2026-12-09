@@ -50,6 +50,7 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     };
     let reads = fields.iter().map(|field| field.read(&private));
     let values = fields.iter().map(|field| field.value(&private));
+    let parts = fields.iter().map(|field| field.schema(&private));
 
     Ok(quote! {
         #[automatically_derived]
@@ -65,6 +66,12 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
                     }
                 }
                 ::core::result::Result::Ok(Self { #(#values),* })
+            }
+
+            fn schema(
+                generator: &mut #private::SchemaGenerator,
+            ) -> #private::Schema {
+                #private::form(::std::vec![#(#parts),*])
             }
         }
     })
@@ -218,6 +225,22 @@ impl Field {
             },
         };
         quote!(::core::option::Option::Some(#part) => { #limit #content_type #store })
+    }
+
+    /// The field's part in the form's schema.
+    fn schema(&self, private: &TokenStream) -> TokenStream {
+        let part = &self.part;
+        let inner = &self.inner;
+        let required = self.shape == Shape::Required && !self.default;
+        let repeated = self.shape == Shape::Repeated;
+        quote! {
+            #private::Part {
+                name: #part,
+                schema: <#inner as #private::FromField>::schema(generator),
+                required: #required,
+                repeated: #repeated,
+            }
+        }
     }
 
     /// The field in the struct expression, from its variable.

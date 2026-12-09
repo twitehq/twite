@@ -9,6 +9,7 @@ pub mod extract;
 pub mod handler;
 pub mod health;
 pub mod middleware;
+pub mod openapi;
 pub mod response;
 mod routing;
 mod serve;

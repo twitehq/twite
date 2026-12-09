@@ -14,7 +14,7 @@ and this project adheres to
   `twite-runtime`, `twite-macros`, `twite-sqlite` and `twite-cli` crates, CI,
   security and release workflows, and the book.
 - Examples, one feature each: `hello`, `models`, `batching`, `tasks`,
-  `streaming`, `uploads` and `config`.
+  `streaming`, `uploads`, `openapi` and `config`.
 - `twite-macros`: `#[derive(FromMultipart)]`, re-exported by
   `twite-runtime` with the `macros` feature, with serde-style attributes:
   `rename`, `limit = "50 MiB"`, `content_type = "image/*"` and `default` on
@@ -23,7 +23,8 @@ and this project adheres to
 - `twite-core`: the `Error` type (kind, code and message, serializable), its
   `ErrorKind` and a `Result` alias. With the `axum` feature, `Error` implements
   `IntoResponse` and converts from axum's extractor rejections, and with the
-  `multipart` feature from its multipart ones.
+  `multipart` feature from its multipart ones. With the `openapi` feature,
+  its schema and its OpenAPI responses.
   `check::Check`, what health probes watch, with its `check::CheckStatus`:
   starting, up or failed; `check::from_fn` makes one from a closure.
 - `twite-sqlite`: `SqliteStore`, a task store in a SQLite database through
@@ -58,6 +59,16 @@ and this project adheres to
     pending tasks a durable store kept;
   - `extract`: `Json`, `Path` and `Query` whose rejection is a Twite error;
   - `handler`: the `not_found` and `method_not_allowed` fallbacks;
+  - `openapi`: the application's OpenAPI 3.1 document, made from its
+    endpoints' types with aide and schemars: a handler's arguments implement
+    `OperationInput` and its response `OperationOutput`, and JSON types
+    derive `schemars::JsonSchema`. `Router::openapi(OpenApi::new(..))`, an
+    application setting, serves it at `/openapi.json` and, with the `scalar`
+    feature (on by default in `twite`), a page to browse it at `/docs`.
+    Batch endpoints document one item, task endpoints their `202 Accepted`
+    answer and task routes, and every endpoint the errors of its limits;
+    `summary`, `description` and `tag` set an endpoint's text. Multipart
+    forms get their schema from `#[derive(FromMultipart)]`;
   - `middleware`: `handle_error` for middleware errors (timeouts, load
     shedding), `CatchPanicLayer` for panics, and `Layers`, the usual layers
     of an application: `TelemetryLayer` around `CatchPanicLayer`;
@@ -100,13 +111,13 @@ and this project adheres to
     background; until it loads, requests get `model_loading`, and if it
     fails, `model_failed`, with the cause logged once. A handle is a
     `Check`: up once loaded, failed if it failed to load;
-  - `response`: `Sse` (Server-Sent Events, with `response::sse::{Event,
-    End}`) and `Ndjson` (newline-delimited JSON) responses from a stream of
-    results. An error before the first item is an ordinary error response; an error after it ends the stream
-    with an error message (`event: error`, or an `{"error": …}` line). SSE
-    streams end with a configurable `End` marker (`event: done` by default)
-    and send keep-alive comments; `Sse::events` takes `Event`s with names
-    and ids. HTTP metrics measure requests until their body is sent;
+  - `response`: `sse::Sse<T>` (Server-Sent Events, with `sse::Event` and
+    `sse::End`) and `ndjson::Ndjson<T>` (newline-delimited JSON) responses
+    from a stream of results of `T`. An error before the first item is an ordinary error
+    response; an error after it ends the stream with an error message
+    (`event: error`, or an `{"error": …}` line). SSE streams end with a
+    configurable `End` marker (`event: done` by default) and send
+    keep-alive comments; `Sse::events` takes `Event`s with names and ids. HTTP metrics measure requests until their body is sent;
   - `extract::multipart` (the `multipart` feature): `Multipart<T>` reads a
     `multipart/form-data` request into a `FromMultipart` type, field by
     field with `FromField` (text, numbers, `Bytes`, `Json<T>`, and files as

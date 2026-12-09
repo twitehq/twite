@@ -274,6 +274,10 @@ where
     }
 }
 
+/// A model adds nothing to an operation: every endpoint documents the
+/// `503 Service Unavailable` of a model still loading.
+impl<M> crate::openapi::OperationInput for Model<M> {}
+
 /// A model is up once it is loaded, and failed if it failed to load. Its
 /// name is its type's.
 impl<M: Send + Sync> Check for ModelHandle<M> {

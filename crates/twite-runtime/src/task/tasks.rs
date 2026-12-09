@@ -757,6 +757,9 @@ impl<S: Send + Sync> FromRequestParts<S> for Tasks {
     }
 }
 
+/// Tasks add nothing to an operation.
+impl crate::openapi::OperationInput for Tasks {}
+
 /// Wall-clock time that advances with tokio's clock, so that a paused clock
 /// in tests also pauses task timestamps and expiry.
 struct Clock {

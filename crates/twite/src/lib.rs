@@ -14,7 +14,7 @@ mod book {
 pub use twite_core::{Error, ErrorKind, Result};
 #[doc(inline)]
 pub use twite_runtime::{
-    Router, Serve, batch, config, endpoint, extract, handler, middleware, response, serve,
+    Router, Serve, batch, config, endpoint, extract, handler, middleware, openapi, response, serve,
     shutdown_signal, task, telemetry,
 };
 
