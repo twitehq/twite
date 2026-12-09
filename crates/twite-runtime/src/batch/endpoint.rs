@@ -23,7 +23,7 @@ use super::schedule::{Adaptive, Fixed, Schedule, ScheduleExt as _, WarmUp};
 use crate::config::RouterConfig;
 use crate::endpoint::{Endpoint, EndpointRoutes, IntoEndpoint};
 use crate::extract::{Model, ModelHandle};
-use crate::openapi::{Documented, OperationInput, OperationOutput};
+use crate::openapi::{self, Documented, OperationInput, OperationOutput};
 
 /// Turns a batch function into an endpoint that takes one request at a time.
 ///
@@ -267,10 +267,13 @@ where
     M: 'static,
 {
     fn into_routes(self, path: &str) -> EndpointRoutes<S> {
-        EndpointRoutes::handler(
-            post(BatchHandler(self)),
-            Documented::post::<F::Input, F::Output>(path),
-        )
+        // A batch function may fail as a whole, answering every request of
+        // the batch with its error.
+        let operation = Documented::post::<F::Input, F::Output>(path).map(|ctx, operation| {
+            let error = openapi::error_response(ctx, "The batch failed, with this error.");
+            openapi::merge_response(operation, None, error);
+        });
+        EndpointRoutes::handler(post(BatchHandler(self)), operation)
     }
 }
 

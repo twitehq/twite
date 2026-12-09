@@ -313,7 +313,7 @@ where
 
 /// Adds a response for `status`, or the default response, merged with the
 /// one the operation has: both descriptions, and for a content type both
-/// have, either schema.
+/// have, either schema. Either, not exactly one: a body may match both.
 pub(crate) fn merge_response(
     operation: &mut Operation,
     status: Option<spec::StatusCode>,
@@ -336,13 +336,8 @@ pub(crate) fn merge_response(
     for (content_type, media) in response.content {
         match existing.content.get_mut(&content_type) {
             Some(current) => {
-                if let (Some(current), Some(added)) = (&mut current.schema, media.schema)
-                    && current.json_schema != added.json_schema
-                {
-                    let either = schemars::json_schema!({
-                        "oneOf": [current.json_schema.clone(), added.json_schema],
-                    });
-                    current.json_schema = either;
+                if let (Some(current), Some(added)) = (&mut current.schema, media.schema) {
+                    current.json_schema = either(&current.json_schema, &added.json_schema);
                 }
             }
             None => {
@@ -405,6 +400,29 @@ pub(crate) fn content_response(
         },
     );
     response
+}
+
+/// A schema either of two match: their alternatives, once each, in one
+/// `anyOf`, or one of them if they are the same.
+fn either(current: &schemars::Schema, added: &schemars::Schema) -> schemars::Schema {
+    fn alternatives(schema: &schemars::Schema) -> Vec<serde_json::Value> {
+        match schema.get("anyOf").and_then(serde_json::Value::as_array) {
+            Some(alternatives) if schema.as_object().is_some_and(|object| object.len() == 1) => {
+                alternatives.clone()
+            }
+            _ => vec![schema.clone().to_value()],
+        }
+    }
+    let mut all = alternatives(current);
+    for alternative in alternatives(added) {
+        if !all.contains(&alternative) {
+            all.push(alternative);
+        }
+    }
+    match <[serde_json::Value; 1]>::try_from(all) {
+        Ok([only]) => only.try_into().unwrap_or_else(|_| current.clone()),
+        Err(all) => schemars::json_schema!({"anyOf": all}),
+    }
 }
 
 /// Adds the errors an endpoint's limits cause: a body too large, and the
@@ -510,16 +528,12 @@ fn relative(from: &str, to: &str) -> String {
     }
 }
 
-/// Adds error responses with these statuses and descriptions, unless the
-/// operation already has a response with the status.
+/// Adds error responses with these statuses and descriptions, merged with
+/// the ones the operation has, such as a handler's own body for the status.
 pub(crate) fn add_errors(ctx: &mut GenContext, operation: &mut Operation, errors: &[(u16, &str)]) {
     for &(status, description) in errors {
         let response = error_response(ctx, description);
-        let responses = operation.responses.get_or_insert_with(Default::default);
-        responses
-            .responses
-            .entry(spec::StatusCode::Code(status))
-            .or_insert(ReferenceOr::Item(response));
+        merge_response(operation, Some(spec::StatusCode::Code(status)), response);
     }
 }
 
@@ -631,6 +645,38 @@ mod tests {
                 Some(aide::openapi::StatusCode::Code(422)),
                 super::json_response::<Self>(ctx, "A rule was broken."),
             )]
+        }
+    }
+
+    /// A job a handler queued itself, answered with `202 Accepted`.
+    #[derive(Serialize, JsonSchema)]
+    struct Queued {
+        job: String,
+    }
+
+    impl axum::response::IntoResponse for Queued {
+        fn into_response(self) -> Response {
+            (StatusCode::ACCEPTED, Json(self)).into_response()
+        }
+    }
+
+    impl super::OperationOutput for Queued {
+        type Inner = Self;
+
+        fn inferred_responses(
+            ctx: &mut aide::generate::GenContext,
+            _: &mut aide::openapi::Operation,
+        ) -> Vec<(Option<aide::openapi::StatusCode>, aide::openapi::Response)> {
+            vec![(
+                Some(aide::openapi::StatusCode::Code(202)),
+                super::json_response::<Self>(ctx, "The job was queued."),
+            )]
+        }
+    }
+
+    async fn queue() -> Queued {
+        Queued {
+            job: "x".to_owned(),
         }
     }
 
@@ -779,6 +825,11 @@ mod tests {
             lengths["responses"]["200"]["content"]["application/json"]["schema"]["type"],
             "integer"
         );
+        assert_eq!(
+            lengths["responses"]["default"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/Error",
+            "a batch failing as a whole"
+        );
     }
 
     #[tokio::test]
@@ -919,7 +970,7 @@ mod tests {
 
         // The handler's own 422 and the JSON extractor's are both documented.
         let rejected = &document["paths"]["/check"]["post"]["responses"]["422"];
-        let either = &rejected["content"]["application/json"]["schema"]["oneOf"];
+        let either = &rejected["content"]["application/json"]["schema"]["anyOf"];
         assert_eq!(either.as_array().unwrap().len(), 2, "{rejected}");
         assert!(
             rejected["description"]
@@ -953,6 +1004,73 @@ mod tests {
         statuses.sort_unstable();
         assert_eq!(statuses, [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE]);
         assert_eq!(testing::get(&app, "/").await.status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn task_responses_merge_with_the_handlers_own() {
+        let app: axum::Router = Router::new()
+            .route("/check", task(check))
+            .route("/queue", task(queue))
+            .openapi(OpenApi::new("tasks", "1.0.0"))
+            .into();
+        let document = testing::get(&app, "/openapi.json").await.body;
+        let either = |path: &str, status: &str| {
+            let schema = &document["paths"][path]["post"]["responses"][status]["content"]["application/json"]
+                ["schema"];
+            let mut references: Vec<String> = schema["anyOf"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{path} {status}: {schema}"))
+                .iter()
+                .map(|alternative| alternative["$ref"].as_str().unwrap().to_owned())
+                .collect();
+            references.sort();
+            references
+        };
+
+        // A reused key's `Error`, and the handler's own `422` with
+        // `Prefer: wait=`, which differs from the JSON extractor's `Error`.
+        // Each alternative once, in one `anyOf`, however many merges.
+        assert_eq!(
+            either("/check", "422"),
+            [
+                "#/components/schemas/Error",
+                "#/components/schemas/Rejected"
+            ]
+        );
+
+        // The task, and the handler's own `202` with `Prefer: wait=`.
+        assert_eq!(
+            either("/queue", "202"),
+            [
+                "#/components/schemas/Queued",
+                "#/components/schemas/TaskInfo"
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_merge_with_a_handlers_own_body_for_the_status() {
+        let operation = aide::generate::in_context(|ctx| {
+            let mut operation = aide::openapi::Operation::default();
+            let busy = super::json_response::<Rejected>(ctx, "Busy, in the handler's words.");
+            super::set_response(
+                &mut operation,
+                Some(aide::openapi::StatusCode::Code(503)),
+                busy,
+            );
+            super::limit_errors(ctx, &mut operation);
+            operation
+        });
+        let responses = operation.responses.unwrap();
+        let aide::openapi::ReferenceOr::Item(busy) =
+            &responses.responses[&aide::openapi::StatusCode::Code(503)]
+        else {
+            panic!("an inline response");
+        };
+        let schema = busy.content["application/json"].schema.as_ref().unwrap();
+        let either = schema.json_schema.get("anyOf").unwrap().as_array().unwrap();
+        assert_eq!(either.len(), 2, "the handler's body and the overload error");
+        assert!(busy.description.contains("Or: The service is unavailable"));
     }
 
     #[test]

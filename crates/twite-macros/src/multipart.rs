@@ -76,7 +76,9 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             }
 
             fn content_types() -> ::std::vec::Vec<#private::PartContentTypes> {
-                [#(#content_types),*].into_iter().flatten().collect()
+                let parts: [::core::option::Option<#private::PartContentTypes>; _] =
+                    [#(#content_types),*];
+                parts.into_iter().flatten().collect()
             }
         }
     })

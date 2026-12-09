@@ -789,6 +789,15 @@ mod tests {
             Router::new().route("/transcribe", transcribe).into()
         }
 
+        #[test]
+        fn a_form_may_have_no_fields() {
+            #[derive(FromMultipart)]
+            #[multipart(crate = "crate")]
+            struct Empty {}
+
+            assert_eq!(Empty::content_types(), []);
+        }
+
         #[tokio::test]
         async fn the_document_has_the_forms_parts_and_their_content_types() {
             let app: axum::Router = Router::new()

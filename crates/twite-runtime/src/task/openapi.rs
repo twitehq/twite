@@ -38,20 +38,19 @@ pub(super) fn operations(path: &str, inner: &Documented) -> (Documented, Vec<Doc
                 }
             }
         }
-        openapi::set_response(
-            operation,
-            Some(StatusCode::Code(202)),
-            openapi::json_response::<TaskInfo>(
-                ctx,
-                "The task was accepted: follow it at the `Location` header.",
-            ),
+        // Merged with the handler's own `202`, a result with `Prefer: wait=`.
+        let accepted = openapi::json_response::<TaskInfo>(
+            ctx,
+            "The task was accepted: follow it at the `Location` header.",
         );
-        add_or_describe(ctx, operation, 400, "The `Idempotency-Key` is invalid.");
-        add_or_describe(
+        openapi::merge_response(operation, Some(StatusCode::Code(202)), accepted);
+        openapi::add_errors(
             ctx,
             operation,
-            422,
-            "The `Idempotency-Key` was used for another request.",
+            &[
+                (400, "The `Idempotency-Key` is invalid."),
+                (422, "The `Idempotency-Key` was used for another request."),
+            ],
         );
     });
 
@@ -153,26 +152,6 @@ fn route(
         );
         operation
     })
-}
-
-/// Adds an error response with `status`, or, if the operation has one,
-/// adds `description` to it.
-fn add_or_describe(
-    ctx: &mut GenContext,
-    operation: &mut Operation,
-    status: u16,
-    description: &str,
-) {
-    let existing = operation
-        .responses
-        .as_mut()
-        .and_then(|responses| responses.responses.get_mut(&StatusCode::Code(status)));
-    match existing {
-        Some(ReferenceOr::Item(response)) => {
-            response.description = format!("{} Or: {description}", response.description);
-        }
-        _ => openapi::add_errors(ctx, operation, &[(status, description)]),
-    }
 }
 
 /// Sets a response of a task's [`TaskInfo`].
