@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use twite_config::{Config, ConfigError};
 use twite_core::{Error, Result};
 use twite_runtime::task::TaskStatus;
-use twite_runtime::task::store::{Inserted, StoreFuture, TaskRecord, TaskStore, TaskUpdate};
+use twite_runtime::task::store::{
+    Inserted, StoreFuture, TaskRecord, TaskStore, TaskUpdate, Updated,
+};
 use uuid::Uuid;
 
 use self::row::{Changes, Head, Row, micros};
@@ -184,7 +186,7 @@ impl TaskStore for SqliteStore {
         task: Uuid,
         from: &'static [TaskStatus],
         update: TaskUpdate,
-    ) -> StoreFuture<'_, Option<(TaskStatus, TaskRecord)>> {
+    ) -> StoreFuture<'_, Option<Updated>> {
         self.run(move |connection| {
             let Some(before) = head(connection, task)? else {
                 return Ok(None);
@@ -206,7 +208,10 @@ impl TaskStore for SqliteStore {
                     ))
                     .execute(connection)?;
             }
-            Ok(head(connection, task)?.map(|after| (before.status, after)))
+            Ok(head(connection, task)?.map(|record| Updated {
+                previous: before.status,
+                record,
+            }))
         })
     }
 
