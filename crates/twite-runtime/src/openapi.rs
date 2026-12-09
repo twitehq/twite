@@ -51,7 +51,7 @@
 //! for Auth {}` adds nothing to the document.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use aide::generate::{GenContext, in_context};
@@ -179,23 +179,26 @@ impl OpenApi {
         // Schemas are collected in the thread's generation context until
         // `finish_api` moves them into the document, so every operation is
         // generated here, on one thread, at once.
-        let mut ids = HashMap::new();
+        let mut ids = HashSet::new();
         let operations: Vec<_> = in_context(|ctx| {
             operations
                 .into_iter()
                 .map(|documented| {
                     let mut operation = (documented.generate)(ctx);
-                    add_path_parameters(&documented.path, &mut operation);
-                    // Ids are unique in a document: a repeated one gets a
-                    // number, such as `post_text_to_speech_2`.
-                    let id = operation_id(documented.method, &documented.path);
-                    let count: &mut usize = ids.entry(id.clone()).or_default();
-                    *count += 1;
-                    operation.operation_id = Some(match *count {
-                        1 => id,
-                        count => format!("{id}_{count}"),
-                    });
-                    (documented.path, documented.method, operation)
+                    let path = template(&documented.path);
+                    add_path_parameters(&path, &mut operation);
+                    // Ids are unique in a document: a taken one gets the
+                    // first free number, such as `post_text_to_speech_2`.
+                    let id = operation_id(documented.method, &path);
+                    let mut unique = id.clone();
+                    let mut number = 2;
+                    while ids.contains(&unique) {
+                        unique = format!("{id}_{number}");
+                        number += 1;
+                    }
+                    ids.insert(unique.clone());
+                    operation.operation_id = Some(unique);
+                    (path, documented.method, operation)
                 })
                 .collect()
         });
@@ -381,22 +384,32 @@ pub(crate) fn busy_errors(ctx: &mut GenContext, operation: &mut Operation) {
     );
 }
 
-/// Adds a string parameter for each `{name}` in `path` the operation does not
-/// document, such as one a scalar `Path<u32>` reads: OpenAPI requires every
-/// path parameter.
+/// A route's path as an OpenAPI path template: a wildcard `{*rest}` is
+/// `{rest}`.
+fn template(path: &str) -> String {
+    path.replace("{*", "{")
+}
+
+/// Makes every `{name}` in `path` a required path parameter, adding a string
+/// one for those the operation does not document, such as the one a scalar
+/// `Path<u32>` reads: OpenAPI requires every path parameter, and requires it.
 fn add_path_parameters(path: &str, operation: &mut Operation) {
     let names = path
         .split('{')
         .skip(1)
         .filter_map(|rest| rest.split_once('}').map(|(name, _)| name));
     for name in names {
-        let documented = operation.parameters.iter().any(|parameter| {
-            matches!(
-                parameter,
-                ReferenceOr::Item(Parameter::Path { parameter_data, .. })
-                    if parameter_data.name == name
-            )
-        });
+        let mut documented = false;
+        for parameter in &mut operation.parameters {
+            if let ReferenceOr::Item(Parameter::Path { parameter_data, .. }) = parameter
+                && parameter_data.name == name
+            {
+                // A field with `#[serde(default)]` is not required in its
+                // schema, but a path parameter always is.
+                parameter_data.required = true;
+                documented = true;
+            }
+        }
         if documented {
             continue;
         }
@@ -440,7 +453,11 @@ fn relative(from: &str, to: &str) -> String {
         .count();
     let mut parts: Vec<&str> = vec![".."; directories.len() - common];
     parts.extend(&to[common..]);
-    parts.join("/")
+    match parts.join("/") {
+        // The page's own directory, such as `/` from `/docs`.
+        relative if relative.is_empty() => "./".to_owned(),
+        relative => relative,
+    }
 }
 
 /// Adds error responses with these statuses and descriptions, unless the
@@ -522,6 +539,25 @@ mod tests {
         id.to_string()
     }
 
+    #[derive(Deserialize, JsonSchema)]
+    struct Rest {
+        rest: String,
+    }
+
+    async fn file(Path(rest): Path<Rest>) -> String {
+        rest.rest
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    struct Defaulted {
+        #[serde(default)]
+        page: u32,
+    }
+
+    async fn page(Path(page): Path<Defaulted>) -> String {
+        page.page.to_string()
+    }
+
     async fn lengths(Batch(texts): Batch<Json<String>>) -> Batch<Json<usize>> {
         texts.iter().map(|Json(text)| Json(text.len())).collect()
     }
@@ -536,6 +572,9 @@ mod tests {
             .route("/items/{id}", item)
             .route("/text-to-speech", embed)
             .route("/text_to_speech", embed)
+            .route("/text_to_speech_2", embed)
+            .route("/files/{*rest}", file)
+            .route("/pages/{page}", page)
             .nest("/users", users)
             .openapi(OpenApi::new("embedder", "1.0.0").description("Embeds texts."))
             .into();
@@ -654,20 +693,24 @@ mod tests {
     async fn task_endpoints_document_their_task_routes() {
         let document = document().await;
 
-        // The handler's extractors run with the task: their errors are the
-        // result's, not the submission's.
+        // The handler's responses are the task's result: at once only with
+        // `Prefer: wait=`.
         let submit = &document["paths"]["/summarize"]["post"];
         assert_eq!(
             submit["responses"]["202"]["content"]["application/json"]["schema"]["$ref"],
             "#/components/schemas/TaskInfo"
         );
-        assert!(
-            submit["responses"]["200"]["description"]
+        let description = |status: &str| {
+            submit["responses"][status]["description"]
                 .as_str()
                 .unwrap()
-                .starts_with("With `Prefer: wait=`"),
-        );
-        assert!(submit["responses"]["422"].is_null());
+                .to_owned()
+        };
+        assert!(description("200").starts_with("With `Prefer: wait=`"));
+        let reused = description("422");
+        assert!(reused.starts_with("With `Prefer: wait=`"), "{reused}");
+        assert!(reused.ends_with("Or: The `Idempotency-Key` was used for another request."));
+        assert!(submit["responses"]["409"].is_null());
         assert!(
             submit["responses"]["413"].is_object(),
             "the body is read at once"
@@ -732,6 +775,21 @@ mod tests {
             document["paths"]["/text_to_speech"]["post"]["operationId"],
             "post_text_to_speech_2"
         );
+        assert_eq!(
+            document["paths"]["/text_to_speech_2"]["post"]["operationId"],
+            "post_text_to_speech_2_2"
+        );
+
+        // A wildcard is a plain template parameter, documented once.
+        let file = &document["paths"]["/files/{rest}"]["post"];
+        assert_eq!(file["parameters"].as_array().unwrap().len(), 1);
+        assert_eq!(file["parameters"][0]["name"], "rest");
+
+        // A path parameter is required, even from a defaulted field.
+        assert_eq!(
+            document["paths"]["/pages/{page}"]["post"]["parameters"][0]["required"],
+            true
+        );
     }
 
     #[tokio::test]
@@ -760,6 +818,15 @@ mod tests {
         assert_eq!(relative("/v1/docs", "/v1/openapi.json"), "openapi.json");
         assert_eq!(relative("/v1/docs", "/openapi.json"), "../openapi.json");
         assert_eq!(relative("/docs/", "/openapi.json"), "../openapi.json");
+        assert_eq!(relative("/docs", "/"), "./");
+    }
+
+    #[test]
+    #[should_panic(expected = "the router already has an OpenAPI document")]
+    fn a_router_has_one_document() {
+        let _ = Router::<()>::new()
+            .openapi(OpenApi::new("first", "1.0.0"))
+            .openapi(OpenApi::new("second", "1.0.0").path("/second.json"));
     }
 
     #[test]

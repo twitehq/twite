@@ -180,7 +180,15 @@ where
     /// authentication, apply to them; the document is made when the
     /// application is built, of every endpoint by then. Like the health probes
     /// and metrics, they are outside the application's limits.
+    ///
+    /// # Panics
+    ///
+    /// If the router already has one.
     pub fn openapi(mut self, openapi: OpenApi) -> Self {
+        assert!(
+            self.app.openapi.is_none(),
+            "the router already has an OpenAPI document"
+        );
         let document = Arc::new(OnceLock::new());
         let routes = openapi.routes(Arc::clone(&document));
         self.unlimited.extend(openapi.paths().map(str::to_owned));

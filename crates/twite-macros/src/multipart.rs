@@ -51,6 +51,9 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let reads = fields.iter().map(|field| field.read(&private));
     let values = fields.iter().map(|field| field.value(&private));
     let parts = fields.iter().map(|field| field.schema(&private));
+    let content_types = fields
+        .iter()
+        .filter_map(|field| field.content_types(&private));
 
     Ok(quote! {
         #[automatically_derived]
@@ -72,6 +75,10 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
                 generator: &mut #private::SchemaGenerator,
             ) -> #private::Schema {
                 #private::form(::std::vec![#(#parts),*])
+            }
+
+            fn content_types() -> ::std::vec::Vec<#private::PartContentTypes> {
+                ::std::vec![#(#content_types),*]
             }
         }
     })
@@ -241,6 +248,20 @@ impl Field {
                 repeated: #repeated,
             }
         }
+    }
+
+    /// The part's accepted content types, if it restricts them.
+    fn content_types(&self, private: &TokenStream) -> Option<TokenStream> {
+        let part = &self.part;
+        let accepted = &self.content_types;
+        (!accepted.is_empty()).then(|| {
+            quote! {
+                #private::PartContentTypes {
+                    part: #part,
+                    accepted: ::std::vec![#(#accepted),*],
+                }
+            }
+        })
     }
 
     /// The field in the struct expression, from its variable.

@@ -87,7 +87,9 @@ use std::fmt::{self, Display};
 use std::str::FromStr;
 
 use aide::generate::GenContext;
-use aide::openapi::{self as spec, MediaType, Operation, RequestBody, SchemaObject, StatusCode};
+use aide::openapi::{
+    self as spec, Encoding, MediaType, Operation, RequestBody, SchemaObject, StatusCode,
+};
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Request};
 use axum::http::HeaderMap;
@@ -149,17 +151,24 @@ impl<T: FromMultipart> OperationInput for Multipart<T> {
             required: true,
             ..RequestBody::default()
         };
-        body.content.insert(
-            "multipart/form-data".to_owned(),
-            MediaType {
-                schema: Some(SchemaObject {
-                    json_schema: T::schema(&mut ctx.schema),
-                    example: None,
-                    external_docs: None,
-                }),
-                ..MediaType::default()
-            },
-        );
+        let mut media = MediaType {
+            schema: Some(SchemaObject {
+                json_schema: T::schema(&mut ctx.schema),
+                example: None,
+                external_docs: None,
+            }),
+            ..MediaType::default()
+        };
+        for types in T::content_types() {
+            media.encoding.insert(
+                types.part.to_owned(),
+                Encoding {
+                    content_type: Some(types.accepted.join(", ")),
+                    ..Encoding::default()
+                },
+            );
+        }
+        body.content.insert("multipart/form-data".to_owned(), media);
         operation.request_body = Some(spec::ReferenceOr::Item(body));
     }
 
@@ -202,6 +211,24 @@ pub trait FromMultipart: Sized + Send {
         let _ = generator;
         json_schema!({"type": "object"})
     }
+
+    /// The content types the form's parts accept, for the parts that
+    /// restrict them, in the OpenAPI document. None unless implemented.
+    #[must_use]
+    fn content_types() -> Vec<PartContentTypes> {
+        Vec::new()
+    }
+}
+
+/// The content types a part of a form accepts, such as `audio/*`.
+///
+/// See [`FromMultipart::content_types`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartContentTypes {
+    /// The part's name.
+    pub part: &'static str,
+    /// The content types it accepts, such as `audio/*`.
+    pub accepted: Vec<&'static str>,
 }
 
 /// The parts of a multipart form, read by hand with `Multipart<Fields>`.
@@ -512,7 +539,7 @@ pub mod __private {
     pub use twite_core::Result;
 
     use super::{DUPLICATE_FIELD, Error, MISSING_FIELD, UNKNOWN_FIELD};
-    pub use super::{Field, Fields, FromField, FromMultipart};
+    pub use super::{Field, Fields, FromField, FromMultipart, PartContentTypes};
 
     /// A part of a form's schema.
     pub struct Part {
@@ -732,6 +759,30 @@ mod tests {
 
         fn app() -> axum::Router {
             Router::new().route("/transcribe", transcribe).into()
+        }
+
+        #[tokio::test]
+        async fn the_document_has_the_forms_parts_and_their_content_types() {
+            let app: axum::Router = Router::new()
+                .route("/transcribe", transcribe)
+                .openapi(crate::openapi::OpenApi::new("transcriber", "1.0.0"))
+                .into();
+            let document = crate::testing::get(&app, "/openapi.json").await.body;
+            let form = &document["paths"]["/transcribe"]["post"]["requestBody"]["content"]["multipart/form-data"];
+
+            let schema = &form["schema"];
+            assert_eq!(schema["properties"]["audio"]["format"], "binary");
+            assert_eq!(schema["properties"]["image"]["type"], "array");
+            assert_eq!(
+                schema["properties"]["options"]["$ref"],
+                "#/components/schemas/Options"
+            );
+            assert_eq!(
+                schema["required"],
+                json!(["audio", "temperature", "options"])
+            );
+            assert_eq!(form["encoding"]["audio"]["contentType"], "audio/*");
+            assert!(form["encoding"]["image"].is_null(), "unrestricted");
         }
 
         fn audio() -> Part {

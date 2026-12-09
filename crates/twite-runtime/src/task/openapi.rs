@@ -24,17 +24,17 @@ pub(super) fn operations(path: &str, inner: &Documented) -> (Documented, Vec<Doc
 
     let submit = inner.clone().map(|ctx, operation| {
         // The handler, and its extractors, run later: their responses are the
-        // task's result. Only the ones of a success are answered at once, with
-        // `Prefer: wait=` and a task that finished in time.
+        // task's result, answered at once only with `Prefer: wait=` and a task
+        // that finished in time.
         if let Some(responses) = &mut operation.responses {
-            responses.default = None;
-            responses.responses.retain(|status, _| is_success(status));
-            for response in responses.responses.values_mut() {
+            let condition = "With `Prefer: wait=`, the task's result if it finished in time:";
+            for response in responses
+                .responses
+                .values_mut()
+                .chain(responses.default.as_mut())
+            {
                 if let ReferenceOr::Item(response) = response {
-                    response.description = format!(
-                        "With `Prefer: wait=`, the task's result if it finished in time. {}",
-                        response.description
-                    );
+                    response.description = format!("{condition} {}", response.description);
                 }
             }
         }
@@ -46,13 +46,12 @@ pub(super) fn operations(path: &str, inner: &Documented) -> (Documented, Vec<Doc
                 "The task was accepted: follow it at the `Location` header.",
             ),
         );
-        openapi::add_errors(
+        add_or_describe(ctx, operation, 400, "The `Idempotency-Key` is invalid.");
+        add_or_describe(
             ctx,
             operation,
-            &[
-                (400, "The `Idempotency-Key` is invalid."),
-                (409, "The `Idempotency-Key` was used for another request."),
-            ],
+            422,
+            "The `Idempotency-Key` was used for another request.",
         );
     });
 
@@ -153,16 +152,28 @@ fn route(
     })
 }
 
+/// Adds an error response with `status`, or, if the operation has one,
+/// adds `description` to it.
+fn add_or_describe(
+    ctx: &mut GenContext,
+    operation: &mut Operation,
+    status: u16,
+    description: &str,
+) {
+    let existing = operation
+        .responses
+        .as_mut()
+        .and_then(|responses| responses.responses.get_mut(&StatusCode::Code(status)));
+    match existing {
+        Some(ReferenceOr::Item(response)) => {
+            response.description = format!("{} Or: {description}", response.description);
+        }
+        _ => openapi::add_errors(ctx, operation, &[(status, description)]),
+    }
+}
+
 /// Sets a response of a task's [`TaskInfo`].
 fn set_info(ctx: &mut GenContext, operation: &mut Operation, status: u16, description: &str) {
     let response = openapi::json_response::<TaskInfo>(ctx, description);
     openapi::set_response(operation, Some(StatusCode::Code(status)), response);
-}
-
-/// Whether a response's status is a success, 2XX.
-fn is_success(status: &StatusCode) -> bool {
-    match status {
-        StatusCode::Code(code) => (200..300).contains(code),
-        StatusCode::Range(range) => *range == 2,
-    }
 }
