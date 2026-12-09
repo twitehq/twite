@@ -23,8 +23,8 @@ pub(crate) struct Reply {
 }
 
 /// A configuration with `[server]` settings, such as `timeout = "1s"`.
-pub(crate) fn server(settings: &str) -> crate::config::Config {
-    crate::config::Config::from_toml(&format!("[server]\n{settings}")).unwrap()
+pub(crate) fn server(settings: &str) -> crate::config::LoadedConfig {
+    crate::config::LoadedConfig::from_toml(&format!("[server]\n{settings}")).unwrap()
 }
 
 /// A request with no body, or with a JSON body.
@@ -37,6 +37,16 @@ pub(crate) fn request(method: Method, path: &str, json: Option<&str>) -> Request
         None => builder.body(Body::empty()),
     }
     .unwrap()
+}
+
+/// A `POST` request with a body of `content_type`.
+pub(crate) fn post_body(path: &str, content_type: &str, body: impl Into<Body>) -> Request {
+    Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(CONTENT_TYPE, content_type)
+        .body(body.into())
+        .unwrap()
 }
 
 /// Sends a request to the app and reads the response.
@@ -174,7 +184,9 @@ pub(crate) fn stream_of<T: Send + 'static>(
 }
 
 /// A response's content type and body text.
-pub(crate) async fn read_response(response: impl axum::response::IntoResponse) -> (String, String) {
+pub(crate) async fn read_response(
+    response: impl crate::response::IntoResponse,
+) -> (String, String) {
     let response = response.into_response();
     let content_type = response.headers()[CONTENT_TYPE]
         .to_str()
@@ -254,3 +266,22 @@ pub(crate) fn multipart(path: &str, parts: &[Part]) -> Request {
         .body(Body::from(body))
         .unwrap()
 }
+
+/// Settings for a test model named `$model`, with none: what
+/// `#[derive(Config)]` with `#[config(model)]` writes.
+macro_rules! model_settings {
+    ($name:ident = $model:literal) => {
+        #[derive(serde::Deserialize)]
+        struct $name {}
+
+        impl $crate::config::Config for $name {
+            const SECTION: &str = concat!("models.", $model);
+        }
+
+        impl $crate::model::ModelConfig for $name {
+            const NAME: &str = $model;
+        }
+    };
+}
+
+pub(crate) use model_settings;

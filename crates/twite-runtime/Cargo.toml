@@ -39,7 +39,7 @@ scalar = ["aide/scalar"]
 swagger = ["aide/swagger"]
 redoc = ["aide/redoc"]
 
-# `#[derive(FromMultipart)]`
+# `#[derive(FromMultipart)]` and `#[derive(Config)]`
 macros = ["dep:twite-macros"]
 
 # The task store conformance tests, for the stores of other crates

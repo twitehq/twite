@@ -1,8 +1,22 @@
-//! Streamed responses: Server-Sent Events and newline-delimited JSON.
+//! What endpoints answer: `200 OK` with a body, or an [`Error`].
 //!
-//! See [`Sse`](sse::Sse) and [`Ndjson`](ndjson::Ndjson).
+//! An endpoint's reply is one of twite's [`IntoResponse`] types:
 //!
-//! Both turn a stream of `Result`s into a response, one message per item:
+//! | Reply | Sent as |
+//! |---|---|
+//! | [`Json`](crate::extract::Json), [`Text`](crate::extract::Text), [`Binary`](crate::extract::Binary) | the body, `200 OK` |
+//! | `()` | an empty `200 OK` |
+//! | [`Sse`](sse::Sse), [`Ndjson`](ndjson::Ndjson) | a stream, `200 OK` |
+//! | `Result<R, Error>` | `R`, or the error, with its kind's status |
+//!
+//! Nothing else: an endpoint answering another status, such as a redirect, is
+//! a plain axum route, [merged](crate::Router::merge) in. So every reply is
+//! documented exactly in the [OpenAPI document](crate::openapi).
+//!
+//! # Streams
+//!
+//! [`Sse`](sse::Sse) and [`Ndjson`](ndjson::Ndjson) turn a stream of
+//! `Result`s into a response, one message per item:
 //!
 //! ```
 //! use futures_util::stream;
@@ -28,6 +42,74 @@
 
 pub mod ndjson;
 pub mod sse;
+
+use aide::openapi::Response as Documentation;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse as _, Response};
+
+use crate::openapi;
+use crate::sealed::{Sealed, Spec};
+
+/// What an endpoint answers: `200 OK` with this, or an [`Error`].
+///
+/// Sealed: implemented for twite's replies only, which the [module
+/// documentation](self) lists. axum's trait of the same name takes any
+/// status; this one takes a body, so that every reply is documented.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not an endpoint's reply",
+    note = "an endpoint answers `200` with `Json`, `Text`, `Binary`, `()` or a stream, or an \
+            `Error`, whose kind gives the status; for another status, merge an `axum::Router`"
+)]
+pub trait IntoResponse: Send + Sealed {
+    /// The response.
+    #[doc(hidden)]
+    fn into_response(self) -> Response;
+
+    /// Adds the responses it answers with to the endpoint's spec.
+    #[doc(hidden)]
+    fn describe(spec: &mut Spec<'_>);
+}
+
+impl Sealed for () {}
+
+/// An empty `200 OK`.
+impl IntoResponse for () {
+    fn into_response(self) -> Response {
+        StatusCode::OK.into_response()
+    }
+
+    fn describe(spec: &mut Spec<'_>) {
+        spec.document(|_, operation| {
+            openapi::set_ok(
+                operation,
+                Documentation {
+                    description: "Done, with no body.".to_owned(),
+                    ..Documentation::default()
+                },
+            );
+        });
+    }
+}
+
+impl<R, E> Sealed for Result<R, E> {}
+
+/// `R`, or the error with its kind's status.
+impl<R: IntoResponse> IntoResponse for Result<R> {
+    fn into_response(self) -> Response {
+        match self {
+            Ok(reply) => reply.into_response(),
+            Err(error) => error.into_response(),
+        }
+    }
+
+    fn describe(spec: &mut Spec<'_>) {
+        R::describe(spec);
+        spec.document(|ctx, operation| {
+            let error = openapi::error_response(ctx, "An error, as `kind`, `code` and `message`.");
+            openapi::merge_response(operation, None, error);
+        });
+    }
+}
 
 use std::borrow::Cow;
 use std::future::ready;
@@ -121,11 +203,14 @@ fn log(error: &Error) {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::{Method, StatusCode};
     use futures_util::StreamExt as _;
+    use serde_json::Value;
     use twite_core::{Error, ErrorKind};
 
     use super::{Frame, Frames, Piece};
-    use crate::testing::stream_of;
+    use crate::Router;
+    use crate::testing::{self, stream_of};
 
     async fn start(items: Vec<twite_core::Result<u32>>) -> twite_core::Result<Frames> {
         Frames::start(stream_of(items).map(|item| Frame::json(&item?))).await
@@ -173,5 +258,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(pieces(frames).await, ["1", "error: unavailable"]);
+    }
+
+    #[tokio::test]
+    async fn a_unit_reply_is_an_empty_ok() {
+        async fn nothing() {}
+        let app: axum::Router = Router::new().route("/nothing", nothing).into();
+
+        let reply = testing::send(&app, testing::request(Method::POST, "/nothing", None)).await;
+        assert_eq!((reply.status, reply.body), (StatusCode::OK, Value::Null));
     }
 }

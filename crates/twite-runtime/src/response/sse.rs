@@ -6,17 +6,16 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::time::Duration;
 
-use aide::generate::GenContext;
-use aide::openapi::{self as spec, Operation, StatusCode};
 use axum::response::sse::{self, KeepAlive};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse as _, Response};
 use futures_util::stream::{Stream, StreamExt};
 use schemars::JsonSchema;
 use serde::Serialize;
 use twite_core::{Error, Result};
 
-use super::{Frame, Frames, Piece};
-use crate::openapi::{self, OperationOutput};
+use super::{Frame, Frames, IntoResponse, Piece};
+use crate::openapi;
+use crate::sealed::{Sealed, Spec};
 
 /// One Server-Sent Event: data, and optionally a name and an id.
 ///
@@ -144,7 +143,23 @@ impl<T: Serialize> Sse<T> {
     }
 }
 
-impl<T> IntoResponse for Sse<T> {
+impl<T> Sealed for Sse<T> {}
+
+impl<T: JsonSchema> IntoResponse for Sse<T> {
+    fn describe(spec: &mut Spec<'_>) {
+        spec.document(|ctx, operation| {
+            let response = openapi::content_response(
+                ctx.schema.subschema_for::<T>(),
+                "text/event-stream",
+                "Server-Sent Events: a message per item, its data a JSON value of this schema. \
+                 A failure after the first item ends the stream with an `error` event, its \
+                 data an error as `kind`, `code` and `message`; otherwise it ends with its \
+                 end message, `event: done` unless set otherwise.",
+            );
+            openapi::set_ok(operation, response);
+        });
+    }
+
     fn into_response(self) -> Response {
         let end = self.end;
         let events = self.frames.into_stream().filter_map(move |piece| {
@@ -167,33 +182,6 @@ impl<T> IntoResponse for Sse<T> {
                 .into_response(),
             None => response.into_response(),
         }
-    }
-}
-
-/// A `200 OK` `text/event-stream` response, each message's data of `T`'s
-/// schema.
-impl<T: JsonSchema> OperationOutput for Sse<T> {
-    type Inner = T;
-
-    fn operation_response(ctx: &mut GenContext, _: &mut Operation) -> Option<spec::Response> {
-        Some(openapi::content_response(
-            ctx.schema.subschema_for::<T>(),
-            "text/event-stream",
-            "Server-Sent Events: a message per item, its data a JSON value of this schema. \
-             A failure after the first item ends the stream with an `error` event, its \
-             data an error as `kind`, `code` and `message`; otherwise it ends with its \
-             end message, `event: done` unless set otherwise.",
-        ))
-    }
-
-    fn inferred_responses(
-        ctx: &mut GenContext,
-        operation: &mut Operation,
-    ) -> Vec<(Option<StatusCode>, spec::Response)> {
-        Self::operation_response(ctx, operation)
-            .map(|response| (Some(StatusCode::Code(200)), response))
-            .into_iter()
-            .collect()
     }
 }
 

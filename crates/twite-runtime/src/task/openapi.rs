@@ -4,13 +4,15 @@
 use aide::generate::GenContext;
 use aide::openapi::{Operation, Parameter, ReferenceOr, Response, StatusCode};
 use schemars::JsonSchema;
+use serde::Deserialize;
 
 use super::{StatusQuery, TaskInfo, route_paths};
-use crate::extract::{Path, Query};
-use crate::openapi::{self, Documented, OperationInput as _};
+use crate::extract::{FromRequestParts, Path, Query};
+use crate::openapi::{self, Documented};
+use crate::sealed::Spec;
 
 /// The task id in the task routes' paths.
-#[derive(JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 #[expect(dead_code, reason = "only its schema is used")]
 struct TaskId {
     /// The task's id, from the `Location` its endpoint answered with.
@@ -26,10 +28,9 @@ pub(super) fn operations(path: &str, inner: &Documented) -> (Documented, Vec<Doc
 
     let status = route(inner, "get", &task, |ctx, operation| {
         operation.summary = Some("A task's status".to_owned());
-        Query::<StatusQuery>::operation_input(ctx, operation);
-        for (status, response) in Query::<StatusQuery>::inferred_early_responses(ctx, operation) {
-            openapi::set_response(operation, status, response);
-        }
+        <Query<StatusQuery> as FromRequestParts<()>>::describe(&mut Spec::operation(
+            ctx, operation,
+        ));
         set_info(
             ctx,
             operation,
@@ -171,7 +172,7 @@ fn route(
                 .extensions
                 .insert(openapi::PATH_SCHEMAS.to_owned(), schemas);
         }
-        Path::<TaskId>::operation_input(ctx, &mut operation);
+        <Path<TaskId> as FromRequestParts<()>>::describe(&mut Spec::operation(ctx, &mut operation));
         build(ctx, &mut operation);
         openapi::add_errors(
             ctx,

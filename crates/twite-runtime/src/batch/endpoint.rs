@@ -8,9 +8,8 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
-use axum::extract::{FromRef, FromRequest, MatchedPath, Request, State};
-use axum::handler::Handler;
-use axum::response::{IntoResponse, Response};
+use axum::extract::{FromRef, MatchedPath, Request};
+use axum::response::Response;
 use axum::routing::post;
 use tower::{Layer as _, Service as _};
 use twite_core::Error;
@@ -22,8 +21,11 @@ use super::output::BatchOutput;
 use super::schedule::{Adaptive, Fixed, Schedule, ScheduleExt as _, WarmUp};
 use crate::config::RouterConfig;
 use crate::endpoint::{Endpoint, EndpointRoutes, IntoEndpoint};
-use crate::extract::{Model, ModelHandle};
-use crate::openapi::{self, Documented, OperationInput, OperationOutput};
+use crate::extract::{FromRequest, Model, State};
+use crate::model::{Load, Models};
+use crate::openapi::{self};
+use crate::response::IntoResponse;
+use crate::sealed::Spec;
 
 /// Turns a batch function into an endpoint that takes one request at a time.
 ///
@@ -37,10 +39,9 @@ use crate::openapi::{self, Documented, OperationInput, OperationOutput};
 /// use std::sync::Arc;
 /// use std::time::Duration;
 ///
-/// use axum::Json;
-/// use axum::extract::State;
 /// use twite_runtime::Router;
 /// use twite_runtime::batch::{Batch, Fixed, batch};
+/// use twite_runtime::extract::{Json, State};
 ///
 /// struct Model;
 ///
@@ -177,6 +178,7 @@ impl<F, T> Batched<F, T> {
     fn batcher<S>(
         &self,
         state: &S,
+        models: Option<&Models>,
         route: &str,
         config: Option<&RouterConfig>,
     ) -> Batcher<F::Input, F::Output>
@@ -187,7 +189,11 @@ impl<F, T> Batched<F, T> {
         self.batcher
             .get_or_init(|| {
                 let layer = self.configure(self.layer.cast().name(route), route, config);
-                let batcher = self.function.clone().into_batcher(state.clone(), layer);
+                let models = models.cloned().unwrap_or_default();
+                let batcher = self
+                    .function
+                    .clone()
+                    .into_batcher(state.clone(), models, layer);
                 Box::new(batcher)
             })
             .downcast_ref::<Batcher<F::Input, F::Output>>()
@@ -260,21 +266,33 @@ pub struct BatchEndpoint<M, T>(PhantomData<fn() -> (M, T)>);
 impl<F, T, S, M> IntoEndpoint<BatchEndpoint<M, T>, S> for Batched<F, T>
 where
     F: BatchFn<T, S>,
-    F::Input: FromRequest<S, M> + OperationInput,
-    F::Output: IntoResponse + OperationOutput,
+    F::Input: FromRequest<S, M>,
+    F::Output: IntoResponse,
     S: Clone + Send + Sync + 'static,
     T: 'static,
     M: 'static,
 {
     fn into_routes(self, path: &str) -> EndpointRoutes<S> {
-        // A batch function may fail as a whole, answering every request of
-        // the batch with its error.
-        let operation = Documented::post::<F::Input, F::Output>(path).map(|ctx, operation| {
-            let error = openapi::error_response(ctx, "The batch failed, with this error.");
-            openapi::merge_response(operation, None, error);
-        });
-        EndpointRoutes::handler(post(BatchHandler(self)), operation)
+        EndpointRoutes::handler(post(BatchHandler(self)), path, describe::<F, T, S, M>)
     }
+}
+
+/// A batch endpoint's spec: one item's request and reply, the error of a
+/// batch failing as a whole, which answers every request of the batch, and
+/// the models the function uses.
+fn describe<F, T, S, M>(spec: &mut Spec<'_>)
+where
+    F: BatchFn<T, S>,
+    F::Input: FromRequest<S, M>,
+    F::Output: IntoResponse,
+{
+    F::Output::describe(spec);
+    F::Input::describe(spec);
+    F::describe(spec);
+    spec.document(|ctx, operation| {
+        let error = openapi::error_response(ctx, "The batch failed, with this error.");
+        openapi::merge_response(operation, None, error);
+    });
 }
 
 /// A batch endpoint as an axum handler.
@@ -286,7 +304,7 @@ impl<F: Clone, T> Clone for BatchHandler<F, T> {
     }
 }
 
-impl<F, T, S, M> Handler<(M, T), S> for BatchHandler<F, T>
+impl<F, T, S, M> axum::handler::Handler<(M, T), S> for BatchHandler<F, T>
 where
     F: BatchFn<T, S>,
     F::Input: FromRequest<S, M>,
@@ -303,14 +321,15 @@ where
             let extensions = request.extensions();
             let route = crate::telemetry::route(extensions.get::<MatchedPath>());
             let config = extensions.get::<Arc<RouterConfig>>().map(AsRef::as_ref);
-            let mut batcher = self.0.batcher(&state, route, config);
+            let models = extensions.get::<Models>();
+            let mut batcher = self.0.batcher(&state, models, route, config);
             let input = match F::Input::from_request(request, &state).await {
                 Ok(input) => input,
-                Err(rejection) => return rejection.into_response(),
+                Err(rejection) => return axum::response::IntoResponse::into_response(rejection),
             };
             match batcher.call(input).await {
                 Ok(output) => output.into_response(),
-                Err(error) => error.into_response(),
+                Err(error) => axum::response::IntoResponse::into_response(error),
             }
         })
     }
@@ -329,12 +348,21 @@ pub trait BatchFn<T, S>: Clone + Send + Sync + 'static {
     /// The response for each request.
     type Output: Send + 'static;
 
-    /// Starts a batcher that runs this function with `state`.
+    /// Starts a batcher that runs this function with `state` and the
+    /// application's `models`.
+    #[doc(hidden)]
     fn into_batcher(
         self,
         state: S,
+        models: Models,
         layer: BatchLayer<Self::Input, Self::Output>,
     ) -> Batcher<Self::Input, Self::Output>;
+
+    /// Adds the models it uses to the endpoint's spec.
+    #[doc(hidden)]
+    fn describe(spec: &mut Spec<'_>) {
+        let _ = spec;
+    }
 }
 
 impl<F, Fut, R, In, S> BatchFn<(Batch<In>,), S> for F
@@ -348,7 +376,7 @@ where
     type Input = In;
     type Output = R::Item;
 
-    fn into_batcher(self, _: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+    fn into_batcher(self, _: S, _: Models, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
         layer.layer(tower::service_fn(move |inputs: Vec<In>| {
             let function = self.clone();
             async move { Ok::<_, Infallible>(function(Batch(inputs)).await) }
@@ -369,7 +397,12 @@ where
     type Input = In;
     type Output = R::Item;
 
-    fn into_batcher(self, state: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+    fn into_batcher(
+        self,
+        state: S,
+        _: Models,
+        layer: BatchLayer<In, R::Item>,
+    ) -> Batcher<In, R::Item> {
         layer.layer(tower::service_fn(move |inputs: Vec<In>| {
             let function = self.clone();
             let shared = State(St::from_ref(&state));
@@ -388,7 +421,7 @@ where
     type Input = In;
     type Output = R::Item;
 
-    fn into_batcher(self, _: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+    fn into_batcher(self, _: S, _: Models, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
         let function = self.0;
         layer.layer(blocking(move |inputs: Vec<In>| function(Batch(inputs))))
     }
@@ -406,7 +439,12 @@ where
     type Input = In;
     type Output = R::Item;
 
-    fn into_batcher(self, state: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+    fn into_batcher(
+        self,
+        state: S,
+        _: Models,
+        layer: BatchLayer<In, R::Item>,
+    ) -> Batcher<In, R::Item> {
         let function = self.0;
         layer.layer(blocking(move |inputs: Vec<In>| {
             function(State(St::from_ref(&state)), Batch(inputs))
@@ -421,21 +459,28 @@ where
     R: BatchOutput + Send + 'static,
     R::Item: Send + 'static,
     In: Send + 'static,
-    M: Send + Sync + 'static,
-    ModelHandle<M>: FromRef<S>,
+    M: Load,
     S: Send + Sync + 'static,
 {
     type Input = In;
     type Output = R::Item;
 
-    fn into_batcher(self, state: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
-        let handle = ModelHandle::<M>::from_ref(&state);
+    fn into_batcher(
+        self,
+        _: S,
+        models: Models,
+        layer: BatchLayer<In, R::Item>,
+    ) -> Batcher<In, R::Item> {
         layer.layer(tower::service_fn(move |inputs: Vec<In>| {
             let function = self.clone();
             // A model still loading fails the whole batch.
-            let model = Model::from_handle(&handle);
+            let model = Model::<M>::from_models(Some(&models));
             async move { Ok::<_, Error>(function(model?, Batch(inputs)).await) }
         }))
+    }
+
+    fn describe(spec: &mut Spec<'_>) {
+        spec.uses::<M>();
     }
 }
 
@@ -445,19 +490,26 @@ where
     R: BatchOutput + Send + 'static,
     R::Item: Send + 'static,
     In: Send + 'static,
-    M: Send + Sync + 'static,
-    ModelHandle<M>: FromRef<S>,
+    M: Load,
     S: Send + Sync + 'static,
 {
     type Input = In;
     type Output = R::Item;
 
-    fn into_batcher(self, state: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+    fn into_batcher(
+        self,
+        _: S,
+        models: Models,
+        layer: BatchLayer<In, R::Item>,
+    ) -> Batcher<In, R::Item> {
         let function = self.0;
-        let handle = ModelHandle::<M>::from_ref(&state);
         layer.layer(blocking(move |inputs: Vec<In>| {
-            Model::from_handle(&handle).map(|model| function(model, Batch(inputs)))
+            Model::<M>::from_models(Some(&models)).map(|model| function(model, Batch(inputs)))
         }))
+    }
+
+    fn describe(spec: &mut Spec<'_>) {
+        spec.uses::<M>();
     }
 }
 
@@ -465,16 +517,16 @@ where
 mod tests {
     use std::sync::Arc;
 
-    use axum::Json;
-    use axum::extract::{Request, State};
+    use axum::extract::Request;
     use axum::http::{Method, StatusCode};
     use serde_json::Value;
     use twite_core::{Error, Result};
 
     use crate::batch::test_support::{FullOnly, MS, Sizes};
     use crate::batch::{Batch, Fixed, batch, batch_blocking};
-    use crate::config::Config;
+    use crate::config::LoadedConfig;
     use crate::endpoint::IntoEndpoint;
+    use crate::extract::{Json, State};
     use crate::{Router, testing};
 
     /// Doubles each request's number, recording the size of every batch.
@@ -633,9 +685,21 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn batch_functions_take_a_model() {
-        use crate::extract::{MODEL_LOADING, Model, ModelHandle};
+        use crate::extract::Model;
+        use crate::model::{Load, MODEL_LOADING};
 
         struct Factor(u32);
+
+        crate::testing::model_settings!(FactorConfig = "factor");
+
+        impl Load for Factor {
+            type Config = FactorConfig;
+
+            async fn load(_: FactorConfig) -> Result<Self, Error> {
+                tokio::time::sleep(MS * 100).await;
+                Ok(Self(3))
+            }
+        }
 
         async fn scale(factor: Model<Factor>, Batch(inputs): Batch<Json<u32>>) -> Batch<Json<u32>> {
             inputs
@@ -643,17 +707,16 @@ mod tests {
                 .map(|Json(n)| Json(n * factor.0))
                 .collect()
         }
-        let handle = ModelHandle::pending();
         let app: axum::Router = Router::new()
             .route("/scale", batch(scale).schedule(Fixed::new(MS * 10)))
-            .with_state(handle.clone())
+            .model::<Factor>()
             .into();
 
         let reply = testing::post(&app, "/scale", "2").await;
         assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(reply.body["code"], MODEL_LOADING);
 
-        handle.set(Factor(3)).ok().unwrap();
+        tokio::time::sleep(MS * 200).await;
         let responses = send_all(
             &app,
             vec![post_json("/scale", "2"), post_json("/scale", "5")],
@@ -710,7 +773,7 @@ mod tests {
             Router::new()
                 .route("/b", endpoint)
                 .with_state(Arc::clone(&sizes))
-                .config(&Config::from_toml(config).unwrap())
+                .config(&LoadedConfig::from_toml(config).unwrap())
                 .unwrap(),
         );
 

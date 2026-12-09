@@ -52,9 +52,9 @@
 //! answer and their task routes. Every endpoint documents the errors its
 //! limits cause.
 //!
-//! An extractor or response of one's own implements [`OperationInput`] or
-//! [`OperationOutput`]; their methods are optional, so `impl OperationInput
-//! for Auth {}` adds nothing to the document.
+//! The extractors and replies are a closed set, so every endpoint is
+//! documented exactly; anything else is a plain axum route, which the document
+//! leaves out.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -65,13 +65,14 @@ use aide::openapi::{
     self as spec, MediaType, Operation, Parameter, ParameterData, ParameterSchemaOrContent,
     ReferenceOr, Response, SchemaObject,
 };
-pub use aide::{OperationInput, OperationOutput};
 use axum::body::Bytes;
 use axum::http::header::CONTENT_TYPE;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use schemars::JsonSchema;
 use twite_core::Error;
+
+use crate::sealed::Spec;
 
 /// The OpenAPI document of an application, and where it is served.
 ///
@@ -270,14 +271,14 @@ impl Documented {
         }
     }
 
-    /// The `POST` operation at `path` of a handler taking `I` and returning
-    /// `O`.
-    pub(crate) fn post<I, O>(path: impl Into<String>) -> Self
-    where
-        I: OperationInput + 'static,
-        O: OperationOutput + 'static,
-    {
-        Self::new("post", path, infer::<I, O>)
+    /// The `POST` operation at `path`, which `describe` writes, such as a
+    /// handler's.
+    pub(crate) fn post(path: impl Into<String>, describe: fn(&mut Spec<'_>)) -> Self {
+        Self::new("post", path, move |ctx| {
+            let mut operation = Operation::default();
+            describe(&mut Spec::operation(ctx, &mut operation));
+            operation
+        })
     }
 
     /// Changes the operation once it is generated.
@@ -308,26 +309,6 @@ impl Documented {
             ..self
         }
     }
-}
-
-/// The operation of a handler taking `I` and returning `O`: `I`'s request
-/// and early errors, and `O`'s responses.
-pub(crate) fn infer<I, O>(ctx: &mut GenContext) -> Operation
-where
-    I: OperationInput,
-    O: OperationOutput,
-{
-    let mut operation = Operation::default();
-    I::operation_input(ctx, &mut operation);
-    for (status, response) in O::inferred_responses(ctx, &mut operation) {
-        merge_response(&mut operation, status, response);
-    }
-    // An extractor's errors, when the handler does not run, may share a status
-    // with the handler's own: both are documented.
-    for (status, response) in I::inferred_early_responses(ctx, &mut operation) {
-        merge_response(&mut operation, status, response);
-    }
-    operation
 }
 
 /// Adds a response for `status`, or the default response, merged with the
@@ -381,6 +362,47 @@ pub(crate) fn set_response(
         }
         None => responses.default = Some(ReferenceOr::Item(response)),
     }
+}
+
+/// Sets the request body: of `content_type`, with `schema`.
+pub(crate) fn set_body(
+    ctx: &mut GenContext,
+    operation: &mut Operation,
+    content_type: &str,
+    schema: schemars::Schema,
+) {
+    let description = ctx
+        .resolve_schema(&schema)
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let mut body = spec::RequestBody {
+        description,
+        required: true,
+        ..spec::RequestBody::default()
+    };
+    body.content.insert(
+        content_type.to_owned(),
+        MediaType {
+            schema: Some(SchemaObject {
+                json_schema: schema,
+                example: None,
+                external_docs: None,
+            }),
+            ..MediaType::default()
+        },
+    );
+    operation.request_body = Some(ReferenceOr::Item(body));
+}
+
+/// Sets the `200 OK` response, a reply's.
+pub(crate) fn set_ok(operation: &mut Operation, response: Response) {
+    set_response(operation, Some(spec::StatusCode::Code(200)), response);
+}
+
+/// The schema of binary content, such as a file.
+pub(crate) fn binary() -> schemars::Schema {
+    schemars::json_schema!({"type": "string", "format": "binary"})
 }
 
 /// A JSON response of `T`'s schema.
@@ -632,7 +654,7 @@ mod tests {
     use super::{OpenApi, operation_id, relative};
     use crate::batch::{Batch, batch};
     use crate::endpoint::EndpointExt as _;
-    use crate::extract::{Json, Path, Query};
+    use crate::extract::{Json, Path, Query, Text as Plain};
     use crate::task::{Tasks, task};
     use crate::{Router, testing};
 
@@ -664,12 +686,12 @@ mod tests {
         })
     }
 
-    async fn greet(Path(user): Path<User>, Query(page): Query<Page>) -> twite_core::Result<String> {
-        Ok(format!("{} {:?}", user.user, page.page))
+    async fn greet(Path(user): Path<User>, Query(page): Query<Page>) -> twite_core::Result<Plain> {
+        Ok(format!("{} {:?}", user.user, page.page).into())
     }
 
-    async fn item(Path(id): Path<u32>, _: Tasks) -> String {
-        id.to_string()
+    async fn item(Path(id): Path<u32>, _: Tasks) -> Plain {
+        id.to_string().into()
     }
 
     #[derive(Deserialize, JsonSchema)]
@@ -677,8 +699,8 @@ mod tests {
         rest: String,
     }
 
-    async fn file(Path(rest): Path<Rest>) -> String {
-        rest.rest
+    async fn file(Path(rest): Path<Rest>) -> Plain {
+        rest.rest.into()
     }
 
     #[derive(Deserialize, JsonSchema)]
@@ -687,66 +709,8 @@ mod tests {
         page: u32,
     }
 
-    async fn page(Path(page): Path<Defaulted>) -> String {
-        page.page.to_string()
-    }
-
-    /// A rule of the service's own a request broke.
-    #[derive(Serialize, JsonSchema)]
-    struct Rejected {
-        rule: String,
-    }
-
-    impl axum::response::IntoResponse for Rejected {
-        fn into_response(self) -> Response {
-            (StatusCode::UNPROCESSABLE_ENTITY, Json(self)).into_response()
-        }
-    }
-
-    impl super::OperationOutput for Rejected {
-        type Inner = Self;
-
-        fn inferred_responses(
-            ctx: &mut aide::generate::GenContext,
-            _: &mut aide::openapi::Operation,
-        ) -> Vec<(Option<aide::openapi::StatusCode>, aide::openapi::Response)> {
-            vec![(
-                Some(aide::openapi::StatusCode::Code(422)),
-                super::json_response::<Self>(ctx, "A rule was broken."),
-            )]
-        }
-    }
-
-    /// A job a handler queued itself, answered with `202 Accepted`.
-    #[derive(Serialize, JsonSchema)]
-    struct Queued {
-        job: String,
-    }
-
-    impl axum::response::IntoResponse for Queued {
-        fn into_response(self) -> Response {
-            (StatusCode::ACCEPTED, Json(self)).into_response()
-        }
-    }
-
-    impl super::OperationOutput for Queued {
-        type Inner = Self;
-
-        fn inferred_responses(
-            ctx: &mut aide::generate::GenContext,
-            _: &mut aide::openapi::Operation,
-        ) -> Vec<(Option<aide::openapi::StatusCode>, aide::openapi::Response)> {
-            vec![(
-                Some(aide::openapi::StatusCode::Code(202)),
-                super::json_response::<Self>(ctx, "The job was queued."),
-            )]
-        }
-    }
-
-    async fn queue() -> Queued {
-        Queued {
-            job: "x".to_owned(),
-        }
+    async fn page(Path(page): Path<Defaulted>) -> Plain {
+        page.page.to_string().into()
     }
 
     /// A pair, which is a tuple.
@@ -755,25 +719,23 @@ mod tests {
         pair: (u32, String),
     }
 
-    async fn check(Json(pair): Json<Pair>) -> Result<String, Rejected> {
+    async fn check(Json(pair): Json<Pair>) -> twite_core::Result<Plain> {
         if pair.pair.0 == 0 {
-            return Err(Rejected {
-                rule: "positive".to_owned(),
-            });
+            return Err(twite_core::Error::invalid_input("not positive"));
         }
-        Ok(pair.pair.1)
+        Ok(Plain(pair.pair.1))
     }
 
-    async fn pair(Path((number, name)): Path<(u32, String)>) -> String {
-        format!("{number} {name}")
+    async fn pair(Path((number, name)): Path<(u32, String)>) -> Plain {
+        format!("{number} {name}").into()
     }
 
-    async fn listed(Path(values): Path<Vec<u32>>) -> String {
-        format!("{values:?}")
+    async fn listed(Path(values): Path<Vec<u32>>) -> Plain {
+        format!("{values:?}").into()
     }
 
-    async fn mapped(Path(values): Path<std::collections::HashMap<String, u32>>) -> String {
-        format!("{}", values.len())
+    async fn mapped(Path(values): Path<std::collections::HashMap<String, u32>>) -> Plain {
+        format!("{}", values.len()).into()
     }
 
     /// A key that is either of two shapes.
@@ -791,15 +753,15 @@ mod tests {
         key: Key,
     }
 
-    async fn lookup(Path(lookup): Path<Lookup>) -> String {
+    async fn lookup(Path(lookup): Path<Lookup>) -> Plain {
         match lookup.key {
-            Key::Id { id } => id.to_string(),
-            Key::Name { name } => name,
+            Key::Id { id } => id.to_string().into(),
+            Key::Name { name } => name.into(),
         }
     }
 
-    async fn job(Path(id): Path<u32>) -> String {
-        id.to_string()
+    async fn job(Path(id): Path<u32>) -> Plain {
+        id.to_string().into()
     }
 
     async fn count() -> twite_core::Result<crate::response::ndjson::Ndjson<u32>> {
@@ -1144,25 +1106,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schemas_are_json_schema_2020_12_and_errors_are_merged() {
+    async fn schemas_are_json_schema_2020_12() {
         let document = document().await;
 
         // A tuple is `prefixItems`, as OpenAPI 3.1's dialect has it.
         let pair = &document["components"]["schemas"]["Pair"]["properties"]["pair"];
         assert_eq!(pair["prefixItems"].as_array().unwrap().len(), 2, "{pair}");
         assert!(!pair["items"].is_array(), "{pair}");
-
-        // The handler's own 422 and the JSON extractor's are both documented.
-        let rejected = &document["paths"]["/check"]["post"]["responses"]["422"];
-        let either = &rejected["content"]["application/json"]["schema"]["anyOf"];
-        assert_eq!(either.as_array().unwrap().len(), 2, "{rejected}");
-        assert!(
-            rejected["description"]
-                .as_str()
-                .unwrap()
-                .contains("A rule was broken."),
-            "{rejected}"
-        );
     }
 
     #[tokio::test]
@@ -1179,9 +1129,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_endpoint_at_the_documents_path_stays_within_the_limits() {
-        async fn slow() -> &'static str {
+        async fn slow() -> Plain {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            "done"
+            Plain::from("done")
         }
         let app: axum::Router = Router::new()
             .route("/", slow)
@@ -1202,53 +1152,11 @@ mod tests {
         assert_eq!(testing::get(&app, "/").await.status, StatusCode::OK);
     }
 
-    #[tokio::test]
-    async fn task_responses_merge_with_the_handlers_own() {
-        let app: axum::Router = Router::new()
-            .route("/check", task(check))
-            .route("/queue", task(queue))
-            .openapi(OpenApi::new("tasks", "1.0.0"))
-            .into();
-        let document = testing::get(&app, "/openapi.json").await.body;
-        let either = |path: &str, status: &str| {
-            let schema = &document["paths"][path]["post"]["responses"][status]["content"]["application/json"]
-                ["schema"];
-            let mut references: Vec<String> = schema["anyOf"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{path} {status}: {schema}"))
-                .iter()
-                .map(|alternative| alternative["$ref"].as_str().unwrap().to_owned())
-                .collect();
-            references.sort();
-            references
-        };
-
-        // A reused key's `Error`, and the handler's own `422` with
-        // `Prefer: wait=`, which differs from the JSON extractor's `Error`.
-        // Each alternative once, in one `anyOf`, however many merges.
-        assert_eq!(
-            either("/check", "422"),
-            [
-                "#/components/schemas/Error",
-                "#/components/schemas/Rejected"
-            ]
-        );
-
-        // The task, and the handler's own `202` with `Prefer: wait=`.
-        assert_eq!(
-            either("/queue", "202"),
-            [
-                "#/components/schemas/Queued",
-                "#/components/schemas/TaskInfo"
-            ]
-        );
-    }
-
     #[test]
-    fn errors_merge_with_a_handlers_own_body_for_the_status() {
+    fn errors_merge_with_a_response_for_the_status() {
         let operation = aide::generate::in_context(|ctx| {
             let mut operation = aide::openapi::Operation::default();
-            let busy = super::json_response::<Rejected>(ctx, "Busy, in the handler's words.");
+            let busy = super::json_response::<Embedding>(ctx, "Busy, in other words.");
             super::set_response(
                 &mut operation,
                 Some(aide::openapi::StatusCode::Code(503)),
@@ -1265,7 +1173,7 @@ mod tests {
         };
         let schema = busy.content["application/json"].schema.as_ref().unwrap();
         let either = schema.json_schema.get("anyOf").unwrap().as_array().unwrap();
-        assert_eq!(either.len(), 2, "the handler's body and the overload error");
+        assert_eq!(either.len(), 2, "the body and the overload error");
         assert!(busy.description.contains("Or: The service is unavailable"));
     }
 
@@ -1304,7 +1212,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "set tasks, limits, config and openapi on the outermost router")]
+    #[should_panic(
+        expected = "set tasks, limits, config, openapi, models and health on the outermost router"
+    )]
     fn the_document_belongs_to_the_outermost_router() {
         let inner = Router::<()>::new().openapi(OpenApi::new("inner", "1.0.0"));
         let _ = Router::<()>::new().merge(inner);

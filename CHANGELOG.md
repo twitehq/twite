@@ -32,11 +32,14 @@ and this project adheres to
   restarts, opened at a path or with `SqliteStore::from_config` from
   the `[sqlite]` section. `twite` re-exports it as `twite::sqlite` with the
   `sqlite` feature.
-- `twite-config`: `Config`, a service's settings as a document of sections,
-  loaded with figment by `Config::load` from `twite.toml` or the file named
-  by `TWITE_CONFIG`, then `TWITE_` environment variables
-  (`TWITE_SERVER__TIMEOUT=30s`). Each component reads its own section into
-  its own type with `Config::section`, and so can the application; errors
+- `twite-config`: `LoadedConfig`, a service's settings as a document of
+  sections, loaded with figment by `LoadedConfig::load` from `twite.toml` or
+  the file named by `TWITE_CONFIG`, then `TWITE_` environment variables
+  (`TWITE_SERVER__TIMEOUT=30s`). A section's settings are a `Config`, a
+  type that names its section (`ServerConfig` is `[server]`), read with
+  `LoadedConfig::get`; without its section it is read from an empty one, so
+  required settings are errors and `#[serde(default)]` ones take defaults; `#[derive(Config)]`, with the `macros` feature, names
+  it after the type. Components and the application read theirs alike; errors
   name the setting and where it came from. `duration` and `size` serde
   helpers read `"60s"` or `"1h 30m"`, and `"100 MiB"`.
 - `twite`: the facade. Each item has one import path: `Router`, `serve`,
@@ -57,12 +60,21 @@ and this project adheres to
     merging or nesting a router with these settings panics. Converting it
     into an `axum::Router` builds the whole application, and resumes the
     pending tasks a durable store kept;
-  - `extract`: `Json`, `Path` and `Query` whose rejection is a Twite error;
-  - `handler`: the `not_found` and `method_not_allowed` fallbacks;
+  - `extract`: the closed set of extractors an endpoint takes, behind the
+    sealed `FromRequestParts` and `FromRequest`, named as axum's: bodies
+    `Json<T>`, `Text` and `Binary`, the last argument; `Path<T>`,
+    `Query<T>`, `State<T>` (through `FromRef`), `Model<M>`, and `Local<T>`,
+    a value a tower layer put in the request's extensions. Every rejection
+    is a twite `Error`;
+  - `response`: the sealed `IntoResponse`, what an endpoint answers: `200
+    OK` with `Json<T>`, `Text`, `Binary`, `()` or a stream, or an `Error`,
+    whose kind gives the status. Anything else is a plain axum route;
+  - `handler`: `Handler`, an endpoint's handler, an async function of
+    twite's extractors, the body last, and a reply, which twite runs as an
+    axum handler; and the `not_found` and `method_not_allowed` fallbacks;
   - `openapi`: the application's OpenAPI 3.1 document, made from its
-    endpoints' types with aide and schemars: a handler's arguments implement
-    `OperationInput` and its response `OperationOutput`, and JSON types
-    derive `schemars::JsonSchema`. `Router::openapi(OpenApi::new(..))`, an
+    endpoints' extractors and replies, whose JSON types derive
+    `schemars::JsonSchema`. `Router::openapi(OpenApi::new(..))`, an
     application setting, serves it at `/openapi.json` and, with a UI feature,
     a page to browse it at `/docs`: `scalar`, `swagger` or `redoc`, each
     built into the binary, none by default, and only one at a time, which
@@ -107,15 +119,19 @@ and this project adheres to
     metrics recorded through the `metrics` facade: HTTP request duration
     and active requests (OpenTelemetry names), batch size, queue wait,
     duration and rejections, and task counts and durations;
-  - `extract::{Model, ModelHandle}`: models live in the application's
-    state as `ModelHandle<M>` and reach handlers, and batch functions,
-    through the `Model<M>` extractor; asking for a model the state does not hold does not compile.
-    `ModelHandle::load` and `ModelHandle::load_blocking` load a model in the
-    background; until it loads, requests get `model_loading`, and if it
-    fails, `model_failed`, with the cause logged once. A handle is a
-    `Check`: up once loaded, failed if it failed to load;
-  - `response`: `sse::Sse<T>` (Server-Sent Events, with `sse::Event` and
-    `sse::End`) and `ndjson::Ndjson<T>` (newline-delimited JSON) responses
+  - `model::Load` and `Router::model::<M>()`: a model implements `Load`:
+    its settings, a `ModelConfig` that names the model and is read from
+    `[models.<name>]` (`#[derive(Config)]` with `#[config(model)]`), how it
+    loads, and how it warms up; the application registers it by type. Registered
+    models load in the background when the application is built, and reach
+    handlers and batch functions through the `Model<M>` extractor, with no
+    state wiring. Building the application panics, before any model starts,
+    if an endpoint uses a model nobody registers, a model's settings do not
+    read, or `[models]` names an unregistered model. Until a model is ready,
+    requests get `model_loading`, and if it fails, `model_failed`, with the
+    cause logged once;
+  - `response::sse::Sse<T>` (Server-Sent Events, with `sse::Event` and
+    `sse::End`) and `response::ndjson::Ndjson<T>` (newline-delimited JSON) responses
     from a stream of results of `T`. An error before the first item is an ordinary error
     response; an error after it ends the stream with an error message
     (`event: error`, or an `{"error": …}` line). SSE streams end with a
@@ -142,13 +158,13 @@ and this project adheres to
     precedence;
     configured paths with no endpoint are rejected at startup. `KIB`,
     `MIB` and `GIB` for sizes;
-  - `health::Probes`: the liveness and readiness probes, `/livez` and
-    `/readyz` (paths configurable), served by `routes()` to merge into a
-    router. `readiness(check)` adds a check readiness waits for, failing
-    while it is starting or failed; `liveness(check)` one liveness watches,
-    failing once it failed, so the process is restarted.
-    `readiness_model::<M>()` and `liveness_model::<M>()` read the model's
-    handle from the state, and do not compile if the state holds none;
+  - `health::Probes` and `Router::health`: the liveness and readiness
+    probes, `/livez` and `/readyz` (paths configurable). Both watch every
+    registered model: readiness waits for it to be ready, liveness fails
+    once it failed to load, so the process is restarted.
+    `readiness(check)` adds a check readiness waits for, failing while it
+    is starting or failed; `liveness(check)` one liveness watches, failing
+    once it failed;
   - `serve(listener, app)`: `axum::serve` with a graceful shutdown on
     Ctrl+C or `SIGTERM` (`shutdown_signal`), or on a signal of its own;
   - `telemetry::TelemetryLayer`: request ids, spans and HTTP metrics.

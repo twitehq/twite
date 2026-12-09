@@ -39,7 +39,7 @@ redoc = ["twite-runtime/redoc"]
 # `extract::Multipart`, `File` and `TempFile`, for uploads
 multipart = ["twite-runtime/multipart"]
 
-# `#[derive(FromMultipart)]`
+# `#[derive(FromMultipart)]` and `#[derive(Config)]`
 macros = ["twite-runtime/macros"]
 
 # `twite::sqlite`, a SQLite task store, so tasks survive restarts

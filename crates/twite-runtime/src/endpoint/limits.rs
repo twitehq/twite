@@ -37,9 +37,10 @@ pub const GIB: usize = 1 << 30;
 ///
 /// use twite_runtime::Router;
 /// use twite_runtime::endpoint::{EndpointExt as _, Limits, MIB};
+/// use twite_runtime::extract::{Binary, Text};
 ///
-/// async fn transcribe(audio: axum::body::Bytes) -> String {
-///     audio.len().to_string()
+/// async fn transcribe(audio: Binary) -> Text {
+///     Text(audio.body().len().to_string())
 /// }
 ///
 /// let app: Router = Router::new()
@@ -263,8 +264,6 @@ async fn run(
 ) -> Response {
     let response = async move {
         match max_body_size {
-            // A `DefaultBodyLimit` layer inside this one, such as the
-            // handler's own, still takes precedence.
             Some(max) => {
                 let Ok(response) = DefaultBodyLimit::max(max)
                     .layer(next)
@@ -304,25 +303,25 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use axum::extract::State;
     use axum::http::StatusCode;
     use tokio::sync::Notify;
 
     use super::Limits;
     use crate::Router;
-    use crate::config::Config;
+    use crate::config::LoadedConfig;
     use crate::endpoint::{EndpointExt as _, IntoEndpoint, KIB};
+    use crate::extract::{State, Text};
     use crate::testing::{get, post, server};
 
     const SLOW: Duration = Duration::from_secs(90);
 
-    async fn echo(body: String) -> String {
+    async fn echo(body: Text) -> Text {
         body
     }
 
-    async fn slow() -> &'static str {
+    async fn slow() -> Text {
         tokio::time::sleep(SLOW).await;
-        "done"
+        Text::from("done")
     }
 
     /// `endpoint` at `/echo`, and [`echo`] at `/other` and `/third`.
@@ -389,8 +388,11 @@ mod tests {
         use crate::batch::{Batch, Fixed, batch};
         use crate::task::task;
 
-        async fn lengths(Batch(texts): Batch<String>) -> Batch<String> {
-            texts.iter().map(|text| text.len().to_string()).collect()
+        async fn lengths(Batch(texts): Batch<Text>) -> Batch<Text> {
+            texts
+                .iter()
+                .map(|text| Text(text.as_str().len().to_string()))
+                .collect()
         }
 
         let router = Router::new()
@@ -418,15 +420,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_endpoints_concurrency_limit_is_its_own() {
-        async fn busy(State(release): State<Arc<Notify>>) -> &'static str {
+        async fn busy(State(release): State<Arc<Notify>>) -> Text {
             release.notified().await;
-            "done"
+            Text::from("done")
         }
 
         let release = Arc::new(Notify::new());
         let router = Router::new()
             .route("/busy", busy.max_concurrency(1))
-            .route("/hello", || async { "hello" })
+            .route("/hello", || async { Text::from("hello") })
             .with_state(Arc::clone(&release));
         let app = axum::Router::from(router);
 
@@ -450,7 +452,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_configuration_takes_precedence_over_the_code() {
-        let config = Config::from_toml(
+        let config = LoadedConfig::from_toml(
             r#"
             [server]
             max_body_size = 16
@@ -487,22 +489,10 @@ mod tests {
         assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
-    #[tokio::test]
-    async fn an_endpoints_own_body_limit_layer_takes_precedence() {
-        use axum::extract::DefaultBodyLimit;
-        use axum::handler::Handler as _;
-
-        let endpoint = echo.layer(DefaultBodyLimit::max(128)).max_body_size(8);
-        let app = axum::Router::from(routes(endpoint));
-
-        let reply = post(&app, "/echo", &"a".repeat(100)).await;
-        assert_eq!(reply.status, StatusCode::OK);
-    }
-
     #[test]
     #[should_panic(expected = "[routes] names paths that have no endpoint: [\"/echoo\"]")]
     fn configured_routes_with_no_endpoint_panic() {
-        let config = Config::from_toml("[routes.\"/echoo\"]\ntimeout = \"1s\"").unwrap();
+        let config = LoadedConfig::from_toml("[routes.\"/echoo\"]\ntimeout = \"1s\"").unwrap();
         let _ = axum::Router::from(routes(echo).config(&config).unwrap());
     }
 
@@ -510,7 +500,7 @@ mod tests {
     fn paths_in_axum_routers_cannot_be_checked() {
         let admin: axum::Router =
             axum::Router::new().route("/version", axum::routing::get(|| async { "1.0" }));
-        let config = Config::from_toml("[routes.\"/version\"]\ntimeout = \"1s\"").unwrap();
+        let config = LoadedConfig::from_toml("[routes.\"/version\"]\ntimeout = \"1s\"").unwrap();
         let _ = axum::Router::from(routes(echo).merge(admin).config(&config).unwrap());
     }
 

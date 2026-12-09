@@ -411,7 +411,6 @@ dependencies = [
 name = "example-config"
 version = "0.0.0"
 dependencies = [
- "axum",
  "serde",
  "tokio",
  "tracing-subscriber",
@@ -431,6 +430,7 @@ dependencies = [
 name = "example-models"
 version = "0.0.0"
 dependencies = [
+ "serde",
  "tokio",
  "tracing-subscriber",
  "twite",

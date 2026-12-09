@@ -31,7 +31,7 @@ use super::store::{
     TaskUpdate,
 };
 use super::{Resume, Resumed};
-use crate::config::{Config, ConfigError, TasksConfig};
+use crate::config::{ConfigError, LoadedConfig, TasksConfig};
 use crate::{endpoint, telemetry};
 
 const PENDING: &[TaskStatus] = &[TaskStatus::Pending];
@@ -192,8 +192,8 @@ impl Tasks {
     ///
     /// If the section is invalid, such as a sensitive header with an invalid
     /// name.
-    pub fn from_config(config: &Config) -> std::result::Result<Self, ConfigError> {
-        let config: TasksConfig = config.section("tasks")?;
+    pub fn from_config(config: &LoadedConfig) -> std::result::Result<Self, ConfigError> {
+        let config: TasksConfig = config.get()?;
         let headers = config
             .sensitive_headers
             .iter()
@@ -742,10 +742,10 @@ impl fmt::Debug for Tasks {
     }
 }
 
-/// The [`Tasks`] of the server, from the request's extensions.
-impl<S: Send + Sync> FromRequestParts<S> for Tasks {
-    type Rejection = Error;
+impl crate::sealed::Sealed for Tasks {}
 
+/// The [`Tasks`] of the server, from the request's extensions.
+impl<S: Send + Sync> crate::extract::FromRequestParts<S> for Tasks {
     fn from_request_parts(parts: &mut Parts, _: &S) -> impl Future<Output = Result<Self>> + Send {
         std::future::ready(
             parts
@@ -757,8 +757,17 @@ impl<S: Send + Sync> FromRequestParts<S> for Tasks {
     }
 }
 
-/// Tasks add nothing to an operation.
-impl crate::openapi::OperationInput for Tasks {}
+/// For the task routes, which are axum routes.
+impl<S: Send + Sync> FromRequestParts<S> for Tasks {
+    type Rejection = Error;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        state: &S,
+    ) -> impl Future<Output = Result<Self>> + Send {
+        <Self as crate::extract::FromRequestParts<S>>::from_request_parts(parts, state)
+    }
+}
 
 /// Wall-clock time that advances with tokio's clock, so that a paused clock
 /// in tests also pauses task timestamps and expiry.

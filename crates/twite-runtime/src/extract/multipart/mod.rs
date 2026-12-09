@@ -86,14 +86,9 @@ mod file;
 use std::fmt::{self, Display};
 use std::str::FromStr;
 
-use aide::generate::GenContext;
-use aide::openapi::{
-    self as spec, Encoding, MediaType, Operation, RequestBody, SchemaObject, StatusCode,
-};
+use aide::openapi::{self as spec, Encoding, MediaType, RequestBody, SchemaObject};
 use axum::body::Bytes;
-use axum::extract::{FromRequest, Request};
-use axum::http::HeaderMap;
-use axum::http::header::CONTENT_TYPE;
+use axum::extract::Request;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::DeserializeOwned;
 use twite_core::{Error, Result};
@@ -104,8 +99,10 @@ use twite_core::{Error, Result};
 pub use twite_macros::FromMultipart;
 
 pub use self::file::{File, TempFile};
-use crate::extract::Json;
-use crate::openapi::{self, OperationInput};
+use crate::extract::media::{check_content_type, content_type, essence};
+use crate::extract::{FromRequest, Json};
+use crate::openapi;
+use crate::sealed::{Sealed, Spec};
 
 /// The code of errors for a field that is missing.
 pub const MISSING_FIELD: &str = "missing_field";
@@ -124,13 +121,14 @@ pub struct Multipart<T>(pub T);
 
 wrapper!(Multipart);
 
+impl<T> Sealed for Multipart<T> {}
+
+/// A `multipart/form-data` body of `T`'s [schema](FromMultipart::schema).
 impl<T, S> FromRequest<S> for Multipart<T>
 where
     T: FromMultipart,
     S: Send + Sync,
 {
-    type Rejection = Error;
-
     async fn from_request(request: Request, state: &S) -> Result<Self> {
         if !content_type(request.headers())
             .is_some_and(|value| essence(value).eq_ignore_ascii_case("multipart/form-data"))
@@ -139,63 +137,54 @@ where
                 "Expected a request with `Content-Type: multipart/form-data`.",
             ));
         }
-        let inner = axum::extract::Multipart::from_request(request, state).await?;
+        let inner = <axum::extract::Multipart as axum::extract::FromRequest<S>>::from_request(
+            request, state,
+        )
+        .await?;
         T::from_multipart(Fields { inner }).await.map(Self)
     }
-}
 
-/// A `multipart/form-data` body of `T`'s [schema](FromMultipart::schema).
-impl<T: FromMultipart> OperationInput for Multipart<T> {
-    fn operation_input(ctx: &mut GenContext, operation: &mut Operation) {
-        let mut body = RequestBody {
-            required: true,
-            ..RequestBody::default()
-        };
-        let mut media = MediaType {
-            schema: Some(SchemaObject {
-                json_schema: T::schema(&mut ctx.schema),
-                example: None,
-                external_docs: None,
-            }),
-            ..MediaType::default()
-        };
-        for types in T::content_types() {
-            media.encoding.insert(
-                types.part.to_owned(),
-                Encoding {
-                    content_type: Some(types.accepted.join(", ")),
-                    ..Encoding::default()
-                },
+    fn describe(spec: &mut Spec<'_>) {
+        spec.document(|ctx, operation| {
+            let mut body = RequestBody {
+                required: true,
+                ..RequestBody::default()
+            };
+            let mut media = MediaType {
+                schema: Some(SchemaObject {
+                    json_schema: T::schema(&mut ctx.schema),
+                    example: None,
+                    external_docs: None,
+                }),
+                ..MediaType::default()
+            };
+            for types in T::content_types() {
+                media.encoding.insert(
+                    types.part.to_owned(),
+                    Encoding {
+                        content_type: Some(types.accepted.join(", ")),
+                        ..Encoding::default()
+                    },
+                );
+            }
+            body.content.insert("multipart/form-data".to_owned(), media);
+            operation.request_body = Some(spec::ReferenceOr::Item(body));
+            openapi::add_errors(
+                ctx,
+                operation,
+                &[
+                    (400, "The body is not a valid multipart form."),
+                    (
+                        415,
+                        "The body, or a part, does not have an accepted content type.",
+                    ),
+                    (
+                        422,
+                        "A part is missing, unexpected, sent twice, or invalid.",
+                    ),
+                ],
             );
-        }
-        body.content.insert("multipart/form-data".to_owned(), media);
-        operation.request_body = Some(spec::ReferenceOr::Item(body));
-    }
-
-    fn inferred_early_responses(
-        ctx: &mut GenContext,
-        _: &mut Operation,
-    ) -> Vec<(Option<StatusCode>, spec::Response)> {
-        vec![
-            (
-                Some(StatusCode::Code(400)),
-                openapi::error_response(ctx, "The body is not a valid multipart form."),
-            ),
-            (
-                Some(StatusCode::Code(415)),
-                openapi::error_response(
-                    ctx,
-                    "The body, or a part, does not have an accepted content type.",
-                ),
-            ),
-            (
-                Some(StatusCode::Code(422)),
-                openapi::error_response(
-                    ctx,
-                    "A part is missing, unexpected, sent twice, or invalid.",
-                ),
-            ),
-        ]
+        });
     }
 }
 
@@ -502,7 +491,7 @@ impl FromField for Bytes {
     }
 
     fn schema(_: &mut SchemaGenerator) -> Schema {
-        binary()
+        openapi::binary()
     }
 }
 
@@ -518,11 +507,6 @@ impl<T: DeserializeOwned + JsonSchema + Send> FromField for Json<T> {
     fn content_type() -> Option<&'static str> {
         Some("application/json")
     }
-}
-
-/// The schema of binary content, such as a file.
-fn binary() -> Schema {
-    json_schema!({"type": "string", "format": "binary"})
 }
 
 /// Implements [`FromField`] by parsing the part's text.
@@ -628,48 +612,6 @@ pub mod __private {
     }
 }
 
-/// Checks a declared content type against patterns such as `image/*`.
-fn check_content_type(subject: &str, content_type: Option<&str>, accepted: &[&str]) -> Result<()> {
-    let matches = |actual: &str| {
-        let essence = essence(actual);
-        accepted
-            .iter()
-            .any(|pattern| match pattern.strip_suffix("/*") {
-                Some("*") => true,
-                Some(kind) => essence
-                    .split_once('/')
-                    .is_some_and(|(actual, _)| actual.eq_ignore_ascii_case(kind)),
-                None => essence.eq_ignore_ascii_case(pattern),
-            })
-    };
-    let expected = accepted
-        .iter()
-        .map(|pattern| format!("`{pattern}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    match content_type {
-        Some(actual) if matches(actual) => Ok(()),
-        Some(actual) => Err(Error::unsupported_media_type(format!(
-            "{subject} has the content type `{actual}`; expected {expected}."
-        ))),
-        None => Err(Error::unsupported_media_type(format!(
-            "{subject} has no content type; expected {expected}."
-        ))),
-    }
-}
-
-/// A content type's essence, `type/subtype`, without parameters.
-fn essence(content_type: &str) -> &str {
-    content_type.split(';').next().unwrap_or_default().trim()
-}
-
-/// The `Content-Type` header, if it is text.
-fn content_type(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-}
-
 /// A size in bytes, in the largest unit it is a whole number of, binary
 /// before decimal.
 struct DisplaySize(usize);
@@ -703,12 +645,12 @@ mod tests {
     use crate::Router;
     use crate::testing::{Part, multipart, request, send};
 
-    async fn count_parts(Multipart(mut fields): Multipart<Fields>) -> String {
+    async fn count_parts(Multipart(mut fields): Multipart<Fields>) -> crate::extract::Text {
         let mut names = Vec::new();
         while let Some(field) = fields.next_field().await.unwrap() {
             names.push(field.name().unwrap_or_default().to_owned());
         }
-        names.join(",")
+        crate::extract::Text(names.join(","))
     }
 
     #[tokio::test]
@@ -954,7 +896,7 @@ mod tests {
 
             let app: axum::Router = Router::new()
                 .route("/strict", |Multipart(form): Multipart<Strict>| async move {
-                    form.model_name
+                    crate::extract::Text(form.model_name)
                 })
                 .into();
             let reply = send(

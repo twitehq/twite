@@ -52,7 +52,7 @@ See [`examples/`](examples) for small services, one feature each:
 | [`twite-runtime`](crates/twite-runtime) | Serving runtime (endpoints, batching, tasks, health, metrics), re-exported by `twite` as `twite::Router`, `twite::extract` and so on |
 | [`twite-config`](crates/twite-config) | Configuration from a TOML file and `TWITE_` environment variables, re-exported in `twite::config` |
 | [`twite-sqlite`](crates/twite-sqlite) | A SQLite task store, so tasks survive restarts, re-exported as `twite::sqlite` with the `sqlite` feature |
-| [`twite-macros`](crates/twite-macros) | Procedural macros, such as `#[derive(FromMultipart)]`, re-exported with the `macros` feature |
+| [`twite-macros`](crates/twite-macros) | Procedural macros, `#[derive(FromMultipart)]` and `#[derive(Config)]`, re-exported with the `macros` feature |
 | [`twite-cli`](crates/twite-cli) | The `twite` command-line tool |
 
 ## Contributing

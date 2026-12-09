@@ -3,19 +3,20 @@
 use std::fmt;
 use std::path::Path;
 
-use aide::generate::GenContext;
 use aide::openapi::{MediaType, Operation, ReferenceOr, RequestBody, SchemaObject};
 use axum::RequestExt as _;
 use axum::body::Bytes;
-use axum::extract::{FromRequest, Request};
+use axum::extract::Request;
 use futures_util::StreamExt as _;
 use schemars::{Schema, SchemaGenerator};
 use tempfile::{NamedTempFile, TempPath};
 use tokio::io::AsyncWriteExt as _;
 use twite_core::{Error, Result};
 
-use super::{Field, FromField, check_content_type, content_type};
-use crate::openapi::OperationInput;
+use super::{Field, FromField};
+use crate::extract::FromRequest;
+use crate::extract::media::{check_content_type, content_type};
+use crate::sealed::{Sealed, Spec};
 
 /// An uploaded file, read into memory, with its name and content type.
 ///
@@ -122,24 +123,24 @@ impl FromField for File {
     }
 
     fn schema(_: &mut SchemaGenerator) -> Schema {
-        super::binary()
+        crate::openapi::binary()
     }
 }
 
-/// A whole body of any content type.
-impl OperationInput for File {
-    fn operation_input(_: &mut GenContext, operation: &mut Operation) {
-        binary_body(operation);
-    }
-}
+impl Sealed for File {}
 
+/// A whole body of any content type, in memory.
 impl<S: Send + Sync> FromRequest<S> for File {
-    type Rejection = Error;
-
     async fn from_request(request: Request, state: &S) -> Result<Self> {
         let meta = Meta::of_request(&request);
-        let data = Bytes::from_request(request, state).await?;
+        let data = <Bytes as axum::extract::FromRequest<S>>::from_request(request, state).await?;
         Ok(Self { meta, data })
+    }
+
+    fn describe(spec: &mut Spec<'_>) {
+        spec.document(|_, operation| {
+            binary_body(operation);
+        });
     }
 }
 
@@ -236,14 +237,7 @@ impl FromField for TempFile {
     }
 
     fn schema(_: &mut SchemaGenerator) -> Schema {
-        super::binary()
-    }
-}
-
-/// A whole body of any content type.
-impl OperationInput for TempFile {
-    fn operation_input(_: &mut GenContext, operation: &mut Operation) {
-        binary_body(operation);
+        crate::openapi::binary()
     }
 }
 
@@ -257,7 +251,7 @@ fn binary_body(operation: &mut Operation) {
         "*/*".to_owned(),
         MediaType {
             schema: Some(SchemaObject {
-                json_schema: super::binary(),
+                json_schema: crate::openapi::binary(),
                 example: None,
                 external_docs: None,
             }),
@@ -267,8 +261,15 @@ fn binary_body(operation: &mut Operation) {
     operation.request_body = Some(ReferenceOr::Item(body));
 }
 
+impl Sealed for TempFile {}
+
+/// A whole body of any content type, streamed to a temporary file.
 impl<S: Send + Sync> FromRequest<S> for TempFile {
-    type Rejection = Error;
+    fn describe(spec: &mut Spec<'_>) {
+        spec.document(|_, operation| {
+            binary_body(operation);
+        });
+    }
 
     async fn from_request(request: Request, _: &S) -> Result<Self> {
         let meta = Meta::of_request(&request);

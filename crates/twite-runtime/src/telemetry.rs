@@ -316,10 +316,11 @@ impl Drop for Decrement {
 ///
 /// ```
 /// use twite_runtime::Router;
+/// use twite_runtime::extract::Text;
 /// use twite_runtime::telemetry::TelemetryLayer;
 ///
 /// let app: Router = Router::new()
-///     .route("/hello", || async { "hello" })
+///     .route("/hello", || async { Text::from("hello") })
 ///     .layer(TelemetryLayer::new());
 /// ```
 ///
@@ -397,12 +398,13 @@ where
 ///
 /// ```no_run
 /// use twite_runtime::Router;
+/// use twite_runtime::extract::Text;
 /// use twite_runtime::telemetry::Prometheus;
 ///
 /// let prometheus =
 ///     Prometheus::install().expect("no other recorder is installed");
 /// let app: Router = Router::new()
-///     .route("/hello", || async { "hello" })
+///     .route("/hello", || async { Text::from("hello") })
 ///     .merge(prometheus.routes());
 /// ```
 #[cfg(feature = "prometheus")]
@@ -465,7 +467,6 @@ impl Prometheus {
 mod tests {
     use std::time::Duration;
 
-    use axum::Json;
     use axum::extract::Request;
     use axum::http::{Method, StatusCode};
     use twite_core::Error;
@@ -476,6 +477,7 @@ mod tests {
     };
     use crate::Router;
     use crate::batch::{Batch, Fixed, batch};
+    use crate::extract::{Json, Text};
     use crate::task::task;
     use crate::testing::{Metric, install_metrics, metric, request, send, send_all};
 
@@ -490,7 +492,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_response_has_a_request_id() {
-        let app = app(Router::new().route("/id", || async { "ok" }));
+        let app = app(Router::new().route("/id", || async { Text::from("ok") }));
 
         let reply = send(&app, post("/id")).await;
         let generated = reply.headers["x-request-id"].to_str().unwrap();
@@ -509,8 +511,10 @@ mod tests {
     async fn requests_are_counted_by_route_status_and_error_kind() {
         install_metrics();
         let app = app(Router::new()
-            .route("/telemetry/ok", || async { "ok" })
-            .route("/telemetry/forbidden", || async { Error::forbidden("no") }));
+            .route("/telemetry/ok", || async { Text::from("ok") })
+            .route("/telemetry/forbidden", || async {
+                Err::<(), _>(Error::forbidden("no"))
+            }));
 
         send(&app, post("/telemetry/ok")).await;
         send(&app, post("/telemetry/forbidden")).await;
@@ -601,7 +605,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn tasks_are_counted_by_route_and_status() {
         install_metrics();
-        let app = app(Router::new().route("/telemetry/task", task(|| async { "done" })));
+        let app =
+            app(Router::new().route("/telemetry/task", task(|| async { Text::from("done") })));
 
         assert_eq!(
             send(&app, post("/telemetry/task")).await.status,

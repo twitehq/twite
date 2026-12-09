@@ -1,19 +1,15 @@
 //! Health probes for liveness and readiness, over [`Check`]s.
 //!
-//! [`Probes`] serves a liveness probe, [`LIVEZ`], and a readiness probe,
-//! [`READYZ`].
+//! [`Probes`], served by [`Router::health`](crate::Router::health): a
+//! liveness probe, [`LIVEZ`], and a readiness probe, [`READYZ`].
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use axum::extract::{FromRef, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use twite_core::Error;
 use twite_core::check::{Check, CheckStatus};
-
-use crate::Router;
-use crate::extract::ModelHandle;
 
 /// The path of the liveness probe, unless set with
 /// [`Probes::liveness_path`].
@@ -29,14 +25,17 @@ pub const NOT_READY: &str = "not_ready";
 /// The code of the liveness probe's error once a check failed.
 pub const NOT_LIVE: &str = "not_live";
 
-/// A check a probe watches: given, or read from the state on each probe.
-type Watched<S> = Arc<dyn Fn(&S) -> Arc<dyn Check> + Send + Sync>;
+/// The checks of the application's models, set when it is built.
+pub(crate) type ModelChecks = Arc<OnceLock<Vec<Arc<dyn Check>>>>;
 
 /// A service's health probes, and the [`Check`]s they watch.
 ///
+/// [`Router::health`](crate::Router::health) serves them. Both probes watch
+/// every model the application [registers](crate::Router::model), and the
+/// checks given here.
+///
 /// The two answer different questions. Liveness: should the process be
-/// restarted? Readiness: should it be sent requests now? Both watch
-/// [`Check`]s, such as a [`ModelHandle`], and read the same
+/// restarted? Readiness: should it be sent requests now? Both read the same
 /// [`CheckStatus`] two ways:
 ///
 /// | Status | Readiness | Liveness |
@@ -45,75 +44,59 @@ type Watched<S> = Arc<dyn Fn(&S) -> Arc<dyn Check> + Send + Sync>;
 /// | [`Up`](CheckStatus::Up) | passes | passes |
 /// | [`Failed`](CheckStatus::Failed) | fails | fails |
 ///
-/// Which probe watches which check is the service's choice: a model that
-/// failed to load fails liveness only if liveness watches it, so the process
-/// is restarted to load it again.
+/// So readiness waits for every model to load and warm up, and liveness
+/// fails once one failed to, for the process to be restarted.
 ///
 /// ```
-/// use axum::extract::FromRef;
+/// use serde::Deserialize;
 /// use twite_runtime::Router;
-/// use twite_runtime::extract::{Model, ModelHandle};
+/// use twite_runtime::config::Config;
+/// use twite_runtime::extract::{Model, Text};
 /// use twite_runtime::health::Probes;
+/// use twite_runtime::model::{Load, ModelConfig};
 ///
 /// struct Embedder;
-/// struct Reranker;
 ///
-/// #[derive(Clone, FromRef)]
-/// struct App {
-///     embedder: ModelHandle<Embedder>,
-///     reranker: ModelHandle<Reranker>,
+/// #[derive(Deserialize)]
+/// struct EmbedderConfig {}
+///
+/// // What `#[derive(Config)]` with `#[config(model)]` writes.
+/// impl Config for EmbedderConfig {
+///     const SECTION: &str = "models.embedder";
 /// }
 ///
-/// async fn embed(_: Model<Embedder>) -> &'static str {
-///     "embedded"
+/// impl ModelConfig for EmbedderConfig {
+///     const NAME: &str = "embedder";
 /// }
 ///
-/// let probes = Probes::new()
-///     .readiness_model::<Embedder>()
-///     .readiness_model::<Reranker>()
-///     .liveness_model::<Embedder>();
+/// impl Load for Embedder {
+///     type Config = EmbedderConfig;
+///
+///     async fn load(_: EmbedderConfig) -> twite_core::Result<Self> {
+///         Ok(Self)
+///     }
+/// }
+///
+/// async fn embed(_: Model<Embedder>) -> Text {
+///     Text::from("embedded")
+/// }
 ///
 /// let app: Router = Router::new()
 ///     .route("/embed", embed)
-///     .merge(probes.routes())
-///     .with_state(App {
-///         embedder: ModelHandle::new(Embedder),
-///         reranker: ModelHandle::new(Reranker),
-///     });
+///     .model::<Embedder>()
+///     .health(Probes::new());
 /// ```
-///
-/// A model the state does not hold does not compile:
-///
-/// ```compile_fail,E0277
-/// use twite_runtime::Router;
-/// use twite_runtime::extract::ModelHandle;
-/// use twite_runtime::health::Probes;
-///
-/// struct Embedder;
-/// struct Reranker;
-///
-/// let app: Router = Router::new()
-///     .merge(Probes::new().readiness_model::<Reranker>().routes())
-///     .with_state(ModelHandle::new(Embedder));
-/// ```
-///
-/// `S` is the state of the router the probes are merged into, which the
-/// checks of [`readiness_model`](Self::readiness_model) and
-/// [`liveness_model`](Self::liveness_model) are read from.
+#[derive(Clone)]
 #[must_use]
-pub struct Probes<S = ()> {
-    readiness: Vec<Watched<S>>,
-    liveness: Vec<Watched<S>>,
+pub struct Probes {
+    readiness: Vec<Arc<dyn Check>>,
+    liveness: Vec<Arc<dyn Check>>,
     readiness_path: String,
     liveness_path: String,
 }
 
-impl<S> Probes<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    /// Probes that watch nothing: both answer `200 OK` while the process
-    /// serves requests.
+impl Probes {
+    /// Probes that watch the application's models only.
     pub fn new() -> Self {
         Self {
             readiness: Vec::new(),
@@ -126,38 +109,14 @@ where
     /// Adds a check readiness waits for: it fails until the check is
     /// [`Up`](CheckStatus::Up), and again whenever it is not.
     pub fn readiness(mut self, check: impl Check + 'static) -> Self {
-        self.readiness.push(given(check));
+        self.readiness.push(Arc::new(check));
         self
     }
 
     /// Adds a check liveness watches: it fails once the check is
     /// [`Failed`](CheckStatus::Failed), so the process is restarted.
     pub fn liveness(mut self, check: impl Check + 'static) -> Self {
-        self.liveness.push(given(check));
-        self
-    }
-
-    /// Adds the model `M` to the checks readiness waits for: its
-    /// [`ModelHandle`], read from the state. It compiles only if the state
-    /// holds one.
-    pub fn readiness_model<M>(mut self) -> Self
-    where
-        M: Send + Sync + 'static,
-        ModelHandle<M>: FromRef<S>,
-    {
-        self.readiness.push(model::<S, M>());
-        self
-    }
-
-    /// Adds the model `M` to the checks liveness watches, so that the process
-    /// is restarted if it fails to load: its [`ModelHandle`], read from the
-    /// state. It compiles only if the state holds one.
-    pub fn liveness_model<M>(mut self) -> Self
-    where
-        M: Send + Sync + 'static,
-        ModelHandle<M>: FromRef<S>,
-    {
-        self.liveness.push(model::<S, M>());
+        self.liveness.push(Arc::new(check));
         self
     }
 
@@ -173,53 +132,43 @@ where
         self
     }
 
-    /// The probes' routes, `GET` at their paths, to merge into a router.
-    /// Layers added to the router after merging wrap them, and the
-    /// application's limits do not apply to them.
-    pub fn routes(&self) -> Router<S> {
-        let readiness: Arc<[Watched<S>]> = self.readiness.clone().into();
-        let liveness: Arc<[Watched<S>]> = self.liveness.clone().into();
-        let routes = axum::Router::new()
+    /// The probes' paths.
+    pub(crate) fn paths(&self) -> [&str; 2] {
+        [self.readiness_path.as_str(), self.liveness_path.as_str()]
+    }
+
+    /// The probes' routes, `GET` at their paths, watching `models` too once
+    /// the application is built.
+    pub(crate) fn routes<S>(self, models: &ModelChecks) -> axum::Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
+        let Self {
+            readiness,
+            liveness,
+            readiness_path,
+            liveness_path,
+        } = self;
+        let (ready_models, live_models) = (Arc::clone(models), Arc::clone(models));
+        axum::Router::new()
             .route(
-                &self.readiness_path,
-                get(move |State(state): State<S>| {
-                    std::future::ready(ready(&checks(&readiness, &state)))
-                }),
+                &readiness_path,
+                get(move || std::future::ready(ready(&watched(&readiness, &ready_models)))),
             )
             .route(
-                &self.liveness_path,
-                get(move |State(state): State<S>| {
-                    std::future::ready(live(&checks(&liveness, &state)))
-                }),
-            );
-        Router::unlimited(
-            routes,
-            [self.readiness_path.as_str(), self.liveness_path.as_str()],
-        )
+                &liveness_path,
+                get(move || std::future::ready(live(&watched(&liveness, &live_models)))),
+            )
     }
 }
 
-impl<S> Default for Probes<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
+impl Default for Probes {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<S> Clone for Probes<S> {
-    fn clone(&self) -> Self {
-        Self {
-            readiness: self.readiness.clone(),
-            liveness: self.liveness.clone(),
-            readiness_path: self.readiness_path.clone(),
-            liveness_path: self.liveness_path.clone(),
-        }
-    }
-}
-
-impl<S> fmt::Debug for Probes<S> {
+impl fmt::Debug for Probes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Probes")
             .field("readiness", &self.readiness.len())
@@ -230,24 +179,12 @@ impl<S> fmt::Debug for Probes<S> {
     }
 }
 
-/// A check given as a value.
-fn given<S>(check: impl Check + 'static) -> Watched<S> {
-    let check: Arc<dyn Check> = Arc::new(check);
-    Arc::new(move |_: &S| Arc::clone(&check))
-}
-
-/// The model `M`'s handle, read from the state.
-fn model<S, M>() -> Watched<S>
-where
-    M: Send + Sync + 'static,
-    ModelHandle<M>: FromRef<S>,
-{
-    Arc::new(|state: &S| Arc::new(ModelHandle::<M>::from_ref(state)) as Arc<dyn Check>)
-}
-
-/// The checks a probe watches, for this state.
-fn checks<S>(watched: &[Watched<S>], state: &S) -> Vec<Arc<dyn Check>> {
-    watched.iter().map(|watch| watch(state)).collect()
+/// A probe's checks: its own, and the models'.
+fn watched(own: &[Arc<dyn Check>], models: &ModelChecks) -> Vec<Arc<dyn Check>> {
+    own.iter()
+        .chain(models.get().into_iter().flatten())
+        .cloned()
+        .collect()
 }
 
 /// The names of the checks with `status`, joined.
@@ -287,14 +224,14 @@ fn live(checks: &[Arc<dyn Check>]) -> Result<StatusCode, Error> {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU8, Ordering};
+    use std::time::Duration;
 
-    use axum::extract::FromRef;
     use axum::http::StatusCode;
     use twite_core::check::{self, Check, CheckStatus};
 
     use super::{NOT_LIVE, NOT_READY, Probes};
     use crate::Router;
-    use crate::extract::ModelHandle;
+    use crate::model::Load;
     use crate::testing::get;
 
     /// A check whose status the test sets: 0 starting, 1 up, 2 failed.
@@ -313,7 +250,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_checks_both_probes_pass() {
-        let app = axum::Router::from(Router::new().merge(Probes::new().routes()));
+        let app = axum::Router::from(Router::new().health(Probes::new()));
 
         assert_eq!(get(&app, "/livez").await.status, StatusCode::OK);
         assert_eq!(get(&app, "/readyz").await.status, StatusCode::OK);
@@ -324,7 +261,7 @@ mod tests {
         let (model, check) = switch("model");
         let check = Arc::new(check);
         let probes = Probes::new().readiness(Arc::clone(&check)).liveness(check);
-        let app = axum::Router::from(Router::new().merge(probes.routes()));
+        let app = axum::Router::from(Router::new().health(probes));
 
         // Starting: alive, not ready.
         assert_eq!(get(&app, "/livez").await.status, StatusCode::OK);
@@ -349,7 +286,7 @@ mod tests {
     async fn liveness_watches_only_its_own_checks() {
         let (reranker, check) = switch("reranker");
         reranker.store(2, Ordering::SeqCst);
-        let app = axum::Router::from(Router::new().merge(Probes::new().readiness(check).routes()));
+        let app = axum::Router::from(Router::new().health(Probes::new().readiness(check)));
 
         assert_eq!(get(&app, "/livez").await.status, StatusCode::OK);
         assert_eq!(
@@ -358,34 +295,36 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn models_are_read_from_the_state() {
+    #[tokio::test(start_paused = true)]
+    async fn both_probes_watch_the_registered_models() {
         struct Embedder;
-        struct Reranker;
 
-        #[derive(Clone, FromRef)]
-        struct App {
-            embedder: ModelHandle<Embedder>,
-            reranker: ModelHandle<Reranker>,
+        crate::testing::model_settings!(EmbedderConfig = "embedder");
+
+        impl Load for Embedder {
+            type Config = EmbedderConfig;
+
+            async fn load(_: EmbedderConfig) -> twite_core::Result<Self> {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok(Self)
+            }
         }
 
-        let embedder = ModelHandle::pending();
-        let probes = Probes::new()
-            .readiness_model::<Embedder>()
-            .readiness_model::<Reranker>()
-            .liveness_model::<Embedder>();
-        let app = axum::Router::from(Router::new().merge(probes.routes()).with_state(App {
-            embedder: embedder.clone(),
-            reranker: ModelHandle::new(Reranker),
-        }));
+        let (cache, check) = switch("cache");
+        cache.store(1, Ordering::SeqCst);
+        let app = axum::Router::from(
+            Router::new()
+                .model::<Embedder>()
+                .health(Probes::new().readiness(check)),
+        );
 
         let reply = get(&app, "/readyz").await;
         let message = reply.body["message"].as_str().unwrap();
-        assert!(message.contains("Embedder still starting"), "{message}");
-        assert!(!message.contains("Reranker"), "{message}");
+        assert!(message.contains("embedder still starting"), "{message}");
+        assert!(!message.contains("cache"), "{message}");
         assert_eq!(get(&app, "/livez").await.status, StatusCode::OK);
 
-        embedder.set(Embedder).ok().unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(get(&app, "/readyz").await.status, StatusCode::OK);
     }
 
@@ -394,7 +333,7 @@ mod tests {
         let probes = Probes::new()
             .liveness_path("/healthz")
             .readiness_path("/ready");
-        let app = axum::Router::from(Router::new().merge(probes.routes()));
+        let app = axum::Router::from(Router::new().health(probes));
 
         assert_eq!(get(&app, "/healthz").await.status, StatusCode::OK);
         assert_eq!(get(&app, "/ready").await.status, StatusCode::OK);
