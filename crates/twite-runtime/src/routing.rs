@@ -521,7 +521,6 @@ impl Router {
             // Set only here, once: the router is built once.
             let _ = health.set(checks);
         }
-        app.models.set(registry.clone());
 
         if let Some((openapi, document)) = &app.openapi {
             // Set only here, once: the router is built once.
@@ -545,6 +544,8 @@ impl Router {
                 .max_body_size
                 .unwrap_or(ServerConfig::DEFAULT_MAX_BODY_SIZE),
         };
+        let registry = registry.drain_within(defaults.timeout);
+        app.models.set(registry.clone());
         let concurrency = limits
             .max_concurrency
             .map(|max| Arc::new(Semaphore::new(max.get())));

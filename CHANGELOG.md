@@ -137,7 +137,14 @@ and this project adheres to
     current one serves, warm it up and switch; running requests finish on
     their instance, which is freed on a blocking thread after the last;
     a failed reload keeps the current one; one reload runs at a time
-    (`409 model_reloading`). `Model::generation` numbers the instances, and
+    (`409 model_reloading`). `replace::<M>()` and `replace_with::<M>(settings)`,
+    where memory does not hold two instances, drain the current one within
+    the request timeout (`model_still_in_use` if it does not drain, and it
+    serves on), free it, then load the next, answering `503` meanwhile; a
+    failed load brings the previous settings back. `reload_if_changed` and
+    `replace_if_changed` swap only for changed settings, such as on `SIGHUP`
+    (see the `models` example); `settings::<M>()` gives the current ones.
+    `Model::generation` numbers the instances, and
     the `twite.model.generation` and `twite.model.reloads` metrics follow
     them;
   - `response::sse::Sse<T>` (Server-Sent Events, with `sse::Event` and

@@ -89,6 +89,12 @@
 //! [`Model::generation`](crate::extract::Model::generation) tells the instances
 //! apart.
 //!
+//! Where memory does not hold two instances,
+//! [`Models::replace`] drains the current one, frees it, then loads the next,
+//! answering `503` meanwhile. [`Models::reload_if_changed`] and
+//! [`Models::replace_if_changed`] swap only when the settings changed, such
+//! as on `SIGHUP`, which the application handles: twite does not.
+//!
 //! An endpoint using a model no [`Router::model`](crate::Router::model)
 //! registers is a mistake building the application reports, by panicking,
 //! before any request is served.
@@ -107,11 +113,16 @@ pub const MODEL_FAILED: &str = "model_failed";
 /// The code of errors for reloading a model that is already reloading.
 pub const MODEL_RELOADING: &str = "model_reloading";
 
+/// The code of errors for replacing a model whose requests ran too long.
+///
+/// The current instance serves on.
+pub const MODEL_STILL_IN_USE: &str = "model_still_in_use";
+
 mod handle;
 mod models;
 mod registry;
 
-pub(crate) use self::handle::{Loaded, ModelHandle};
+pub(crate) use self::handle::{Loaded, ModelHandle, Swap};
 pub use self::models::{Models, Reloaded};
 pub(crate) use self::registry::{Registration, Registry, start_all};
 

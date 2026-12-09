@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use twite_core::{Error, ErrorKind, Result};
 
-use super::{Load, ModelHandle, Registry, name};
+use super::{Load, ModelHandle, Registry, Swap, name};
 use crate::extract::FromRequestParts;
 use crate::sealed::{Sealed, Spec};
 
@@ -90,42 +90,137 @@ impl Models {
         let _ = self.registry.set(registry);
     }
 
-    /// Reloads the model `M` with its current settings, the ones of the
-    /// latest load, such as to read weights that changed at the same path.
+    /// Reloads the model `M` with its current settings, such as to read
+    /// weights that changed at the same path, without downtime.
     ///
     /// # Errors
     ///
     /// As [`reload_with`](Self::reload_with).
     pub async fn reload<M: Load>(&self) -> Result<Reloaded> {
-        self.handle::<M>()?.reload(None).await
+        self.handle::<M>()?.swap(None, Swap::Overlap).await
     }
 
-    /// Reloads the model `M` with `settings`, such as new weights.
+    /// Reloads the model `M` with `settings`, such as new weights, without
+    /// downtime: the next instance loads while the current one serves.
     ///
     /// # Errors
     ///
-    /// The reload's error, the previous instance still serving; a
+    /// The reload's error, the current instance still serving; a
     /// [`Conflict`](ErrorKind::Conflict) with the code
     /// [`MODEL_RELOADING`](super::MODEL_RELOADING) while `M` already
     /// reloads; an [`Unavailable`](ErrorKind::Unavailable) one while it
     /// first loads, or before the application is built; and a
     /// [`NotFound`](ErrorKind::NotFound) one if `M` is not registered.
     pub async fn reload_with<M: Load>(&self, settings: M::Config) -> Result<Reloaded> {
-        self.handle::<M>()?.reload(Some(settings)).await
+        self.handle::<M>()?
+            .swap(Some(settings), Swap::Overlap)
+            .await
+    }
+
+    /// Replaces the model `M` with an instance of its current settings,
+    /// where memory does not hold two: see
+    /// [`replace_with`](Self::replace_with).
+    ///
+    /// # Errors
+    ///
+    /// As [`replace_with`](Self::replace_with).
+    pub async fn replace<M: Load>(&self) -> Result<Reloaded> {
+        let handle = self.handle::<M>()?;
+        handle.swap(None, Swap::Replace(self.drain()?)).await
+    }
+
+    /// Replaces the model `M` with an instance of `settings`, where memory
+    /// does not hold two.
+    ///
+    /// New requests that use it get `503` with the code
+    /// [`MODEL_LOADING`](super::MODEL_LOADING), and readiness fails, while
+    /// the requests still running on the current instance finish, within
+    /// the application's request timeout; it is freed, and the next one
+    /// loads. If the next one fails to load, the previous settings load
+    /// again; if those fail too, the model is failed, and liveness fails.
+    ///
+    /// # Errors
+    ///
+    /// As [`reload_with`](Self::reload_with); and a
+    /// [`Timeout`](ErrorKind::Timeout) with the code
+    /// [`MODEL_STILL_IN_USE`](super::MODEL_STILL_IN_USE) if the requests
+    /// running on the current instance do not finish in time, which then
+    /// serves on.
+    pub async fn replace_with<M: Load>(&self, settings: M::Config) -> Result<Reloaded> {
+        let handle = self.handle::<M>()?;
+        handle
+            .swap(Some(settings), Swap::Replace(self.drain()?))
+            .await
+    }
+
+    /// Reloads the model `M` with `settings` if they differ from its
+    /// current ones, as [`reload_with`](Self::reload_with); `None` if they
+    /// do not.
+    ///
+    /// # Errors
+    ///
+    /// As [`reload_with`](Self::reload_with).
+    pub async fn reload_if_changed<M>(&self, settings: M::Config) -> Result<Option<Reloaded>>
+    where
+        M: Load<Config: PartialEq>,
+    {
+        if settings == self.settings::<M>()? {
+            return Ok(None);
+        }
+        self.reload_with::<M>(settings).await.map(Some)
+    }
+
+    /// Replaces the model `M` with `settings` if they differ from its
+    /// current ones, as [`replace_with`](Self::replace_with); `None` if
+    /// they do not.
+    ///
+    /// # Errors
+    ///
+    /// As [`replace_with`](Self::replace_with).
+    pub async fn replace_if_changed<M>(&self, settings: M::Config) -> Result<Option<Reloaded>>
+    where
+        M: Load<Config: PartialEq>,
+    {
+        if settings == self.settings::<M>()? {
+            return Ok(None);
+        }
+        self.replace_with::<M>(settings).await.map(Some)
+    }
+
+    /// The settings of the model `M`'s current instance, or of its first
+    /// load while it has none.
+    ///
+    /// # Errors
+    ///
+    /// [`Unavailable`](ErrorKind::Unavailable) before the application is
+    /// built, and [`NotFound`](ErrorKind::NotFound) if `M` is not registered.
+    pub fn settings<M: Load>(&self) -> Result<M::Config> {
+        Ok(self.handle::<M>()?.settings())
+    }
+
+    /// How long a replacement drains, once the application is built.
+    fn drain(&self) -> Result<std::time::Duration> {
+        Ok(self.registry()?.drain())
     }
 
     /// The handle of the model `M`, once the application is built.
     fn handle<M: Load>(&self) -> Result<ModelHandle<M>> {
-        let registry = self.registry.get().ok_or_else(|| {
-            Error::unavailable(
-                "The application is not built yet, or these are the models of a router merged or \
-                 nested into another: take them from the outermost one.",
-            )
-        })?;
-        registry.get::<M>().cloned().ok_or_else(|| {
+        self.registry()?.get::<M>().cloned().ok_or_else(|| {
             Error::new(
                 ErrorKind::NotFound,
                 format!("The model `{}` is not registered.", name::<M>()),
+            )
+        })
+    }
+}
+
+impl Models {
+    /// The application's registry, once built.
+    fn registry(&self) -> Result<&Registry> {
+        self.registry.get().ok_or_else(|| {
+            Error::unavailable(
+                "The application is not built yet, or these are the models of a router merged or \
+                 nested into another: take them from the outermost one.",
             )
         })
     }
@@ -197,9 +292,10 @@ mod tests {
 
     use super::{Models, Reloaded};
     use crate::Router;
+    use crate::endpoint::Limits;
     use crate::extract::{Json, Model, State};
-    use crate::health::{LIVEZ, Probes};
-    use crate::model::{Load, MODEL_RELOADING, ModelConfig};
+    use crate::health::{LIVEZ, Probes, READYZ};
+    use crate::model::{Load, MODEL_LOADING, MODEL_RELOADING, MODEL_STILL_IN_USE, ModelConfig};
     use crate::testing::{self, request, send};
 
     /// A model that takes a second to load, and serves its version.
@@ -209,7 +305,7 @@ mod tests {
         reloaded: bool,
     }
 
-    #[derive(Clone, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Deserialize)]
     #[serde(default)]
     struct WeightsConfig {
         version: u32,
@@ -480,5 +576,162 @@ mod tests {
         assert_eq!(reply.body["model"], "weights");
         assert_eq!(reply.body["generation"], 2);
         assert_eq!(version_of(&app).await, json!([7, 2, true]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_drains_frees_then_loads() {
+        let (router, gates) = app();
+        let models = router.models();
+        let app = axum::Router::from(router);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let running = tokio::spawn({
+            let app = app.clone();
+            async move { send(&app, request(Method::POST, "/hold", None)).await.body }
+        });
+        gates.holding.notified().await;
+        let replacing = tokio::spawn({
+            let models = models.clone();
+            async move { models.replace_with::<Weights>(settings(2)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Draining: new requests and readiness wait for the next instance.
+        let reply = send(&app, request(Method::POST, "/version", None)).await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reply.body["code"], MODEL_LOADING);
+        assert_eq!(
+            testing::get(&app, READYZ).await.status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(testing::get(&app, LIVEZ).await.status, StatusCode::OK);
+
+        gates.release.notify_one();
+        assert_eq!(running.await.unwrap(), json!([1, 1, false]));
+        let replaced = replacing.await.unwrap().unwrap();
+        assert_eq!(replaced.generation, 2);
+        // Loaded from scratch: the previous instance was gone.
+        assert_eq!(version_of(&app).await, json!([2, 2, false]));
+        assert_eq!(models.settings::<Weights>().unwrap(), settings(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_gives_up_on_an_instance_still_in_use() {
+        /// Keeps the instance it got, past its request.
+        async fn keep(model: Model<Weights>) {
+            tokio::spawn(async move {
+                std::future::pending::<()>().await;
+                drop(model);
+            });
+        }
+
+        let (router, _) = app();
+        let router = router
+            .route("/keep", keep)
+            .limits(Limits::new().timeout(Duration::from_secs(5)));
+        let models = router.models();
+        let app = axum::Router::from(router);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            send(&app, request(Method::POST, "/keep", None))
+                .await
+                .status,
+            StatusCode::OK
+        );
+
+        let started = tokio::time::Instant::now();
+        let error = models.replace::<Weights>().await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Timeout);
+        assert_eq!(error.code(), MODEL_STILL_IN_USE);
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        assert_eq!(version_of(&app).await, json!([1, 1, false]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_replacement_loads_the_previous_settings_again() {
+        let (router, _) = app();
+        let models = router.models();
+        let app = axum::Router::from(router);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let failing = WeightsConfig {
+            version: 2,
+            fail: true,
+        };
+        let error = models.replace_with::<Weights>(failing).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Internal);
+        assert_eq!(version_of(&app).await, json!([1, 2, false]));
+        assert_eq!(models.settings::<Weights>().unwrap(), settings(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_whose_previous_settings_fail_too_fails_the_model() {
+        /// Loads once, then never again.
+        struct Once;
+
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+
+        crate::testing::model_settings!(OnceConfig = "once");
+
+        impl Load for Once {
+            type Config = OnceConfig;
+
+            async fn load(_: OnceConfig) -> Result<Self> {
+                tokio::task::yield_now().await;
+                if LOADS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(Self)
+                } else {
+                    Err(twite_core::Error::internal("the weights are gone"))
+                }
+            }
+        }
+
+        let router = Router::new().model::<Once>().health(Probes::new());
+        let models = router.models();
+        let app = axum::Router::from(router);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        models.replace::<Once>().await.unwrap_err();
+        assert_eq!(LOADS.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            testing::get(&app, LIVEZ).await.status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_changed_settings_reload() {
+        let (router, _) = app();
+        let models = router.models();
+        let app = axum::Router::from(router);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert_eq!(models.settings::<Weights>().unwrap(), settings(1));
+        assert!(
+            models
+                .reload_if_changed::<Weights>(settings(1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            models
+                .replace_if_changed::<Weights>(settings(1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let reloaded = models
+            .reload_if_changed::<Weights>(settings(2))
+            .await
+            .unwrap();
+        assert_eq!(reloaded.map(|reloaded| reloaded.generation), Some(2));
+        let replaced = models
+            .replace_if_changed::<Weights>(settings(3))
+            .await
+            .unwrap();
+        assert_eq!(replaced.map(|replaced| replaced.generation), Some(3));
+        assert_eq!(version_of(&app).await, json!([3, 3, false]));
     }
 }

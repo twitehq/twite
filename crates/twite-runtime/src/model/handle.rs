@@ -10,7 +10,9 @@ use metrics::{counter, gauge};
 use twite_core::check::{Check, CheckStatus};
 use twite_core::{Error, ErrorKind, Result};
 
-use super::{Load, MODEL_FAILED, MODEL_LOADING, MODEL_RELOADING, Reloaded, name};
+use super::{
+    Load, MODEL_FAILED, MODEL_LOADING, MODEL_RELOADING, MODEL_STILL_IN_USE, Reloaded, name,
+};
 use crate::telemetry;
 
 /// A registered model: loading, loaded, or failed. Clones share the slot.
@@ -65,9 +67,10 @@ impl<M: Load> ModelHandle<M> {
         };
         let slot = Arc::clone(&handle.slot);
         tokio::spawn(async move {
+            let settings = config.clone();
             match load::<M>(None, config).await {
                 Ok(model) => {
-                    slot.install(model, 1);
+                    slot.install(model, 1, settings);
                     tracing::info!(model = name::<M>(), "model loaded");
                 }
                 Err(error) => {
@@ -97,15 +100,31 @@ impl<M: Load> ModelHandle<M> {
     }
 
     /// Loads the model again with `config`, or with its current settings,
-    /// and swaps it in: see [`Models`](super::Models).
-    pub(crate) async fn reload(&self, config: Option<M::Config>) -> Result<Reloaded> {
+    /// and swaps it in, `how` says: see [`Models`](super::Models).
+    pub(crate) async fn swap(&self, config: Option<M::Config>, how: Swap) -> Result<Reloaded> {
         let slot = Arc::clone(&self.slot);
         // On a task of its own, so that a caller going away, such as a
         // request, does not stop it halfway.
-        tokio::spawn(async move { slot.reload(config).await })
+        tokio::spawn(async move { slot.swap(config, how).await })
             .await
             .unwrap_or_else(|error| Err(Error::internal(error)))
     }
+
+    /// The settings of the instance that serves: see
+    /// [`Models::settings`](super::Models::settings).
+    pub(crate) fn settings(&self) -> M::Config {
+        self.slot.settings().clone()
+    }
+}
+
+/// How a reload swaps instances.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Swap {
+    /// Load the next instance while the current one serves.
+    Overlap,
+    /// Drain the current instance, within the given time, free it, then load
+    /// the next one.
+    Replace(Duration),
 }
 
 impl<M: Load> Slot<M> {
@@ -127,12 +146,13 @@ impl<M: Load> Slot<M> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Serves `model`, as instance `generation`.
-    fn install(&self, model: M, generation: u64) {
+    /// Serves `model`, loaded with `settings`, as instance `generation`.
+    fn install(&self, model: M, generation: u64, settings: M::Config) {
         *self.write() = State::Loaded(Loaded {
             model: Arc::new(model),
             generation,
         });
+        *self.settings() = settings;
         #[expect(
             clippy::cast_precision_loss,
             reason = "generations stay far below 2^52"
@@ -140,7 +160,7 @@ impl<M: Load> Slot<M> {
         gauge!(telemetry::MODEL_GENERATION, "model" => name::<M>()).set(generation as f64);
     }
 
-    async fn reload(&self, config: Option<M::Config>) -> Result<Reloaded> {
+    async fn swap(&self, config: Option<M::Config>, how: Swap) -> Result<Reloaded> {
         let Ok(_reloading) = self.reloading.try_lock() else {
             return Err(Error::conflict(format!(
                 "The model `{}` is already reloading.",
@@ -155,44 +175,107 @@ impl<M: Load> Slot<M> {
             State::Failed => None,
         };
         let config = config.unwrap_or_else(|| self.settings().clone());
-        let settings = config.clone();
-
         let started = Instant::now();
-        let outcome = load::<M>(current.as_ref().map(|current| &*current.model), config).await;
-        let elapsed = started.elapsed();
-        let model = match outcome {
-            Ok(model) => model,
-            Err(error) => {
-                counter!(telemetry::MODEL_RELOADS, "model" => name::<M>(), "outcome" => "failed")
-                    .increment(1);
-                tracing::warn!(
-                    model = name::<M>(),
-                    error = &error as &dyn std::error::Error,
-                    "model failed to reload; the previous one still serves"
-                );
-                return Err(error);
-            }
+        let outcome = match (how, current) {
+            (Swap::Replace(drain), Some(current)) => self.replace(current, config, drain).await,
+            (_, current) => self.overlap(current, config).await,
         };
-
-        let generation = current.as_ref().map_or(1, |current| current.generation + 1);
-        self.install(model, generation);
-        *self.settings() = settings;
-        counter!(telemetry::MODEL_RELOADS, "model" => name::<M>(), "outcome" => "succeeded")
-            .increment(1);
-        tracing::info!(
-            model = name::<M>(),
+        let outcome = outcome.map(|generation| Reloaded {
+            model: name::<M>(),
             generation,
-            seconds = elapsed.as_secs_f64(),
-            "model reloaded"
-        );
+            seconds: started.elapsed().as_secs_f64(),
+        });
+        let label = if outcome.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        counter!(telemetry::MODEL_RELOADS, "model" => name::<M>(), "outcome" => label).increment(1);
+        match &outcome {
+            Ok(reloaded) => tracing::info!(
+                model = name::<M>(),
+                generation = reloaded.generation,
+                seconds = reloaded.seconds,
+                "model reloaded"
+            ),
+            Err(error) => tracing::warn!(
+                model = name::<M>(),
+                error = error as &dyn std::error::Error,
+                "model failed to reload"
+            ),
+        }
+        outcome
+    }
+
+    /// Loads the next instance while `current` serves, then swaps it in; a
+    /// failure leaves `current` serving. Gives the new generation.
+    async fn overlap(&self, current: Option<Loaded<M>>, config: M::Config) -> Result<u64> {
+        let settings = config.clone();
+        let model = load::<M>(current.as_ref().map(|current| &*current.model), config).await?;
+        let generation = current.as_ref().map_or(1, |current| current.generation + 1);
+        self.install(model, generation, settings);
         if let Some(previous) = current {
             retire(previous);
         }
-        Ok(Reloaded {
-            model: name::<M>(),
+        Ok(generation)
+    }
+
+    /// Stops serving `current`, waits up to `drain` for the requests still
+    /// running on it, frees it, then loads the next instance. Gives the new
+    /// generation.
+    ///
+    /// If the requests do not finish in time, `current` serves again. If the
+    /// next instance fails to load, the previous settings load again; if
+    /// those fail too, the model is failed.
+    async fn replace(&self, current: Loaded<M>, config: M::Config, drain: Duration) -> Result<u64> {
+        *self.write() = State::Loading;
+        if !drained(&current.model, drain).await {
+            *self.write() = State::Loaded(current);
+            return Err(Error::new(
+                ErrorKind::Timeout,
+                format!(
+                    "The model `{}` was still in use after {}s; it serves on.",
+                    name::<M>(),
+                    drain.as_secs()
+                ),
+            )
+            .with_code(MODEL_STILL_IN_USE));
+        }
+        let Loaded { model, generation } = current;
+        let _ = tokio::task::spawn_blocking(move || drop(model)).await;
+        tracing::info!(
+            model = name::<M>(),
             generation,
-            seconds: elapsed.as_secs_f64(),
-        })
+            "model freed to load the next one"
+        );
+
+        let settings = config.clone();
+        let error = match load::<M>(None, config).await {
+            Ok(model) => {
+                self.install(model, generation + 1, settings);
+                return Ok(generation + 1);
+            }
+            Err(error) => error,
+        };
+        let previous = self.settings().clone();
+        match load::<M>(None, previous.clone()).await {
+            Ok(model) => {
+                tracing::warn!(
+                    model = name::<M>(),
+                    "the next model failed to load; the previous settings serve again"
+                );
+                self.install(model, generation + 1, previous);
+            }
+            Err(again) => {
+                tracing::error!(
+                    model = name::<M>(),
+                    error = &again as &dyn std::error::Error,
+                    "the previous settings failed to load again; the model is failed"
+                );
+                *self.write() = State::Failed;
+            }
+        }
+        Err(error)
     }
 }
 
@@ -218,14 +301,27 @@ async fn load<M: Load>(current: Option<&M>, config: M::Config) -> Result<M> {
 fn retire<M: Load>(previous: Loaded<M>) {
     tokio::spawn(async move {
         let Loaded { model, generation } = previous;
-        let mut wait = Duration::from_millis(10);
-        while Arc::strong_count(&model) > 1 {
-            tokio::time::sleep(wait).await;
-            wait = (wait * 2).min(Duration::from_secs(1));
-        }
+        drained(&model, Duration::MAX).await;
         let _ = tokio::task::spawn_blocking(move || drop(model)).await;
         tracing::info!(model = name::<M>(), generation, "previous model freed");
     });
+}
+
+/// Waits up to `limit` for `model` to be held by the caller alone, the
+/// requests that held it done. Whether it is.
+async fn drained<M>(model: &Arc<M>, limit: Duration) -> bool {
+    let deadline = tokio::time::Instant::now().checked_add(limit);
+    let mut wait = Duration::from_millis(10);
+    while Arc::strong_count(model) > 1 {
+        let now = tokio::time::Instant::now();
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            return false;
+        }
+        let wait_until = deadline.map_or(now + wait, |deadline| deadline.min(now + wait));
+        tokio::time::sleep_until(wait_until).await;
+        wait = (wait * 2).min(Duration::from_secs(1));
+    }
+    true
 }
 
 /// The error for requests while a model is loading.

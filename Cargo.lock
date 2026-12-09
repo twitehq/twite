@@ -432,6 +432,7 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "tokio",
+ "tracing",
  "tracing-subscriber",
  "twite",
 ]

@@ -1,40 +1,57 @@
-//! A model registered with the application, loaded in the background:
-//! requests and `/readyz` answer that it is loading until it is ready.
+//! A model registered with the application, loaded in the background, and
+//! reloaded without downtime when its settings change.
 //!
 //! ```sh
-//! cargo run -p example-models
+//! TWITE_CONFIG=examples/models/twite.toml cargo run -p example-models
 //! curl localhost:3000/readyz        # 503 for the first two seconds
 //! curl localhost:3000/classify -H 'content-type: application/json' -d '"what a great day"'
+//!
+//! # Edit `positive` in examples/models/twite.toml, then:
+//! kill -HUP $(pgrep example-models)
 //! ```
 
 use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use twite::config::Config;
+use twite::config::{Config, LoadedConfig};
 use twite::extract::{Json, Model};
 use twite::health::Probes;
-use twite::model::Load;
+use twite::model::{Load, Models};
 use twite::{Router, middleware};
 
-/// A toy sentiment model: the share of a text's words it knows as positive.
+/// A toy sentiment model: whether a text has a word it knows as positive.
 struct Sentiment {
-    positive: Vec<&'static str>,
+    positive: Vec<String>,
 }
 
-/// Its settings, `[models.sentiment]`, which name it: none yet.
-#[derive(Clone, Deserialize, Config)]
+/// Its settings, `[models.sentiment]`, which name it.
+#[derive(Clone, PartialEq, Deserialize, Config)]
 #[config(model)]
-struct SentimentConfig {}
+#[serde(default, deny_unknown_fields)]
+struct SentimentConfig {
+    /// The words it knows as positive.
+    positive: Vec<String>,
+}
+
+impl Default for SentimentConfig {
+    fn default() -> Self {
+        Self {
+            positive: ["good", "great", "happy", "love", "nice"]
+                .map(str::to_owned)
+                .into(),
+        }
+    }
+}
 
 impl Load for Sentiment {
     type Config = SentimentConfig;
 
     /// Loads the model, slowly, as a real one would.
-    async fn load(_: SentimentConfig) -> twite::Result<Self> {
+    async fn load(config: SentimentConfig) -> twite::Result<Self> {
         tokio::time::sleep(Duration::from_secs(2)).await;
         Ok(Self {
-            positive: vec!["good", "great", "happy", "love", "nice"],
+            positive: config.positive,
         })
     }
 }
@@ -42,7 +59,7 @@ impl Load for Sentiment {
 impl Sentiment {
     fn is_positive(&self, text: &str) -> bool {
         text.split_whitespace()
-            .any(|word| self.positive.contains(&word.to_lowercase().as_str()))
+            .any(|word| self.positive.contains(&word.to_lowercase()))
     }
 }
 
@@ -50,16 +67,45 @@ async fn classify(model: Model<Sentiment>, Json(text): Json<String>) -> Json<boo
     Json(model.is_positive(&text))
 }
 
+/// Reloads the models whose settings changed, on each `SIGHUP`.
+#[cfg(unix)]
+async fn reload_on_hangup(models: Models) -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut hangups = signal(SignalKind::hangup())?;
+    while hangups.recv().await.is_some() {
+        let settings = LoadedConfig::load().and_then(|config| config.get());
+        let reloaded = match settings {
+            Ok(settings) => models.reload_if_changed::<Sentiment>(settings).await,
+            Err(error) => {
+                tracing::error!(%error, "settings not reloaded");
+                continue;
+            }
+        };
+        match reloaded {
+            Ok(Some(reloaded)) => tracing::info!(generation = reloaded.generation, "reloaded"),
+            Ok(None) => tracing::info!("settings unchanged"),
+            Err(error) => tracing::error!(%error, "reload failed; the previous model serves"),
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
-async fn main() -> std::io::Result<()> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().init();
 
+    let config = LoadedConfig::load()?;
     let app = Router::new()
         .route("/classify", classify)
         .model::<Sentiment>()
         .health(Probes::new())
+        .config(&config)?
         .layer(middleware::Layers::new());
+    #[cfg(unix)]
+    tokio::spawn(reload_on_hangup(app.models()));
 
     let listener = TcpListener::bind("127.0.0.1:3000").await?;
-    twite::serve(listener, app).await
+    twite::serve(listener, app).await?;
+    Ok(())
 }

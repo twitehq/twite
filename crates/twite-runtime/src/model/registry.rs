@@ -5,6 +5,7 @@ use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::de::IgnoredAny;
 use twite_config::{Config, ConfigError, LoadedConfig};
@@ -132,6 +133,7 @@ pub(crate) fn start_all(
     (
         Registry {
             handles: Arc::new(handles),
+            ..Registry::default()
         },
         checks,
     )
@@ -141,12 +143,34 @@ pub(crate) fn start_all(
 ///
 /// Public, in a private module, as the hidden methods of batch functions take
 /// it.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Registry {
     handles: Arc<HashMap<TypeId, Arc<dyn Started>>>,
+    /// How long a replacement waits for the requests still running on an
+    /// instance: the application's request timeout.
+    drain: Duration,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            handles: Arc::default(),
+            drain: crate::config::ServerConfig::DEFAULT_TIMEOUT,
+        }
+    }
 }
 
 impl Registry {
+    /// The registry, draining instances within `drain`.
+    pub(crate) fn drain_within(self, drain: Duration) -> Self {
+        Self { drain, ..self }
+    }
+
+    /// How long a replacement waits for the requests on an instance.
+    pub(crate) fn drain(&self) -> Duration {
+        self.drain
+    }
+
     /// The handle of model `M`, if registered.
     pub(crate) fn get<M: Load>(&self) -> Option<&ModelHandle<M>> {
         self.handles
