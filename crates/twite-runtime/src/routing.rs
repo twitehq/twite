@@ -17,7 +17,7 @@ use crate::config::{ConfigError, LoadedConfig, RouterConfig, ServerConfig};
 use crate::endpoint::{self, Defaults, EndpointRoutes, IntoEndpoint, Limits, ServerLimits};
 use crate::handler;
 use crate::health::{ModelChecks, Probes};
-use crate::model::{self, Load, ModelId, Registration};
+use crate::model::{self, Load, ModelId, Models, Registration};
 use crate::openapi::{self, Documented, OpenApi};
 use crate::task::Tasks;
 
@@ -108,7 +108,7 @@ pub struct Router<S = ()> {
 /// The settings of the application a router is the outermost router of: see
 /// [`Router::tasks`], [`Router::limits`], [`Router::config`] and
 /// [`Router::openapi`].
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct AppSettings {
     pub(crate) tasks: Option<Tasks>,
     pub(crate) limits: Option<Limits>,
@@ -119,9 +119,26 @@ pub(crate) struct AppSettings {
     /// built.
     pub(crate) openapi: Option<(OpenApi, Arc<OnceLock<Bytes>>)>,
     /// The registered models, started when the application is built.
-    pub(crate) models: Vec<Registration>,
+    pub(crate) registrations: Vec<Registration>,
     /// Where the health probes read the models' checks, if served.
     pub(crate) health: Option<ModelChecks>,
+    /// The application's models, which building it sets up.
+    pub(crate) models: Models,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            tasks: None,
+            limits: None,
+            config: None,
+            source: None,
+            openapi: None,
+            registrations: Vec::new(),
+            health: None,
+            models: Models::pending(),
+        }
+    }
 }
 
 impl AppSettings {
@@ -130,7 +147,7 @@ impl AppSettings {
             || self.limits.is_some()
             || self.config.is_some()
             || self.openapi.is_some()
-            || !self.models.is_empty()
+            || !self.registrations.is_empty()
             || self.health.is_some()
     }
 }
@@ -167,13 +184,13 @@ where
         assert!(
             !self
                 .app
-                .models
+                .registrations
                 .iter()
                 .any(|registered| registered.model.name == registration.model.name),
             "a model named `{}` is already registered",
             registration.model.name
         );
-        self.app.models.push(registration);
+        self.app.registrations.push(registration);
         self
     }
 
@@ -192,11 +209,22 @@ where
             self.app.health.is_none(),
             "the router already serves health probes"
         );
-        let models = ModelChecks::default();
+        let checks = ModelChecks::default();
         self.unlimited.extend(probes.paths().map(str::to_owned));
-        let routes = probes.routes(&models);
-        self.app.health = Some(models);
+        let routes = probes.routes(&checks);
+        self.app.health = Some(checks);
         self.map(|router| router.merge(routes))
+    }
+
+    /// The application's [`Models`], to reload them from code outside of
+    /// it, such as a task watching for new weights. Handlers take them as an
+    /// extractor. Models are registered with [`model`](Self::model).
+    ///
+    /// They are this router's, the outermost one, which has the
+    /// application's settings, once the application is built.
+    #[must_use]
+    pub fn models(&self) -> Models {
+        self.app.models.clone()
     }
 
     /// Sets the [`Tasks`] that [task endpoints](crate::task) run, kept in
@@ -458,7 +486,7 @@ impl Router {
         let mut unregistered: Vec<String> = used_models
             .iter()
             .filter(|(_, model)| {
-                !app.models
+                !app.registrations
                     .iter()
                     .any(|registered| registered.model == *model)
             })
@@ -487,11 +515,13 @@ impl Router {
             );
         }
         let tasks = app.tasks.unwrap_or_default();
-        let (models, checks) = model::start_all(&app.models, &app.source.unwrap_or_default());
+        let (registry, checks) =
+            model::start_all(&app.registrations, &app.source.unwrap_or_default());
         if let Some(health) = &app.health {
             // Set only here, once: the router is built once.
             let _ = health.set(checks);
         }
+        app.models.set(registry.clone());
 
         if let Some((openapi, document)) = &app.openapi {
             // Set only here, once: the router is built once.
@@ -531,7 +561,7 @@ impl Router {
                 endpoint::enforce_defaults,
             ))
             .layer(Extension(tasks.clone()))
-            .layer(Extension(models))
+            .layer(Extension(registry))
             .layer(Extension(defaults));
         // Batch endpoints and endpoint limits read their settings from it.
         let router = match app.config {

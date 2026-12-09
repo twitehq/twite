@@ -57,7 +57,7 @@ pub(crate) type ModelChecks = Arc<OnceLock<Vec<Arc<dyn Check>>>>;
 ///
 /// struct Embedder;
 ///
-/// #[derive(Deserialize)]
+/// #[derive(Clone, Deserialize)]
 /// struct EmbedderConfig {}
 ///
 /// // What `#[derive(Config)]` with `#[config(model)]` writes.

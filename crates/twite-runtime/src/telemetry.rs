@@ -81,6 +81,13 @@ pub const TASK_ACTIVE: &str = "twite.task.active";
 pub const TASK_FINISHED: &str = "twite.task.finished";
 /// How long task handlers ran, in seconds.
 pub const TASK_DURATION: &str = "twite.task.duration";
+/// Which instance of each model serves, by `model`.
+///
+/// 1 for the first, and one more for each reload.
+pub const MODEL_GENERATION: &str = "twite.model.generation";
+/// How many reloads finished, by `model` and `outcome`: `succeeded` or
+/// `failed`.
+pub const MODEL_RELOADS: &str = "twite.model.reloads";
 
 /// Histogram buckets for durations in seconds, from 5 ms to a minute.
 pub const DURATION_BUCKETS: &[f64] = &[
@@ -118,6 +125,8 @@ pub fn describe() {
     describe_gauge!(TASK_ACTIVE, "How many tasks are pending or running.");
     describe_counter!(TASK_FINISHED, "How many tasks finished.");
     describe_histogram!(TASK_DURATION, Unit::Seconds, "How long task handlers ran.");
+    describe_gauge!(MODEL_GENERATION, "Which instance of each model serves.");
+    describe_counter!(MODEL_RELOADS, "How many model reloads finished.");
 }
 
 /// The request span layer [`TelemetryLayer`] uses; see [`trace_layer`].

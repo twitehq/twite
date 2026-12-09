@@ -1,0 +1,299 @@
+//! The models an application registers, and [`Registry`], the ones it
+//! started.
+
+use std::any::{Any, TypeId};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::Arc;
+
+use serde::de::IgnoredAny;
+use twite_config::{Config, ConfigError, LoadedConfig};
+use twite_core::check::Check;
+
+use super::{Load, ModelHandle, ModelId, name};
+
+/// A started model, as the registry holds it: a check, and its handle by
+/// type.
+trait Started: Check {
+    fn as_any(&self) -> &dyn Any;
+}
+
+impl<M: Load> Started for ModelHandle<M> {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// A model the application registers, to start when it is built.
+#[derive(Clone, Copy)]
+pub(crate) struct Registration {
+    pub(crate) model: ModelId,
+    /// Reads the model's settings, and returns what starts it with them.
+    prepare: fn(&LoadedConfig) -> Result<Prepared, ConfigError>,
+}
+
+/// A model with its settings read, ready to start.
+type Prepared = Box<dyn FnOnce() -> Arc<dyn Started> + Send>;
+
+impl Registration {
+    /// The registration of `M`.
+    ///
+    /// # Panics
+    ///
+    /// If the section of its settings is not `[models.<NAME>]`.
+    pub(crate) fn of<M: Load>() -> Self {
+        let section = <M::Config as Config>::SECTION;
+        assert!(
+            section.strip_prefix("models.") == Some(name::<M>()),
+            "the settings of the model `{}` are the section `{section}`, not `models.{}`: derive \
+             them with `#[config(model)]`",
+            name::<M>(),
+            name::<M>()
+        );
+        Self {
+            model: ModelId::of::<M>(),
+            prepare: prepare::<M>,
+        }
+    }
+}
+
+impl fmt::Debug for Registration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Registration")
+            .field(&self.model.name)
+            .finish()
+    }
+}
+
+/// Reads `M`'s settings, from `[models.<NAME>]`.
+fn prepare<M: Load>(config: &LoadedConfig) -> Result<Prepared, ConfigError> {
+    let settings: M::Config = config.get()?;
+    Ok(Box::new(move || {
+        Arc::new(ModelHandle::<M>::start(settings)) as Arc<dyn Started>
+    }))
+}
+
+/// Reads every registered model's settings, then starts them all, returning
+/// their registry and the checks the probes watch.
+///
+/// # Panics
+///
+/// If a model's section does not read, or `[models]` names a model that is
+/// not registered; and outside a tokio runtime.
+pub(crate) fn start_all(
+    registrations: &[Registration],
+    config: &LoadedConfig,
+) -> (Registry, Vec<Arc<dyn Check>>) {
+    #[expect(
+        clippy::zero_sized_map_values,
+        reason = "only the sections' names are read"
+    )]
+    let sections: BTreeMap<String, IgnoredAny> = config
+        .section("models")
+        .unwrap_or_else(|error| panic!("{error}"));
+    let unknown: Vec<&str> = sections
+        .keys()
+        .map(String::as_str)
+        .filter(|name| {
+            !registrations
+                .iter()
+                .any(|registered| registered.model.name == *name)
+        })
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "invalid configuration: [models] names models that are not registered: {unknown:?}"
+    );
+    let prepared: Vec<(ModelId, Prepared)> = registrations
+        .iter()
+        .map(|registration| {
+            let prepared = (registration.prepare)(config).unwrap_or_else(|error| {
+                panic!(
+                    "{error}, in the settings of the model `{}`",
+                    registration.model.name
+                )
+            });
+            (registration.model, prepared)
+        })
+        .collect();
+    assert!(
+        prepared.is_empty() || tokio::runtime::Handle::try_current().is_ok(),
+        "registered models load on a tokio runtime: convert the router into an axum router \
+         inside one"
+    );
+
+    let mut handles = HashMap::new();
+    let mut checks = Vec::new();
+    for (model, start) in prepared {
+        let started = start();
+        checks.push(Arc::clone(&started) as Arc<dyn Check>);
+        handles.insert(model.id, started);
+    }
+    (
+        Registry {
+            handles: Arc::new(handles),
+        },
+        checks,
+    )
+}
+
+/// The models of an application, by type.
+///
+/// Public, in a private module, as the hidden methods of batch functions take
+/// it.
+#[derive(Clone, Default)]
+pub struct Registry {
+    handles: Arc<HashMap<TypeId, Arc<dyn Started>>>,
+}
+
+impl Registry {
+    /// The handle of model `M`, if registered.
+    pub(crate) fn get<M: Load>(&self) -> Option<&ModelHandle<M>> {
+        self.handles
+            .get(&TypeId::of::<M>())?
+            .as_any()
+            .downcast_ref()
+    }
+}
+
+impl fmt::Debug for Registry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Registry")
+            .field("count", &self.handles.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+    use twite_config::{Config, LoadedConfig};
+    use twite_core::Result;
+
+    use crate::Router;
+    use crate::extract::Model;
+    use crate::model::{Load, ModelConfig};
+
+    /// A model whose settings reject unknown keys.
+    struct Strict;
+
+    #[derive(Clone, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictConfig {
+        #[expect(dead_code, reason = "only whether it reads is tested")]
+        text: Option<String>,
+    }
+
+    impl Config for StrictConfig {
+        const SECTION: &str = "models.strict";
+    }
+
+    impl ModelConfig for StrictConfig {
+        const NAME: &str = "strict";
+    }
+
+    impl Load for Strict {
+        type Config = StrictConfig;
+
+        async fn load(_: StrictConfig) -> Result<Self> {
+            tokio::task::yield_now().await;
+            Ok(Self)
+        }
+    }
+
+    async fn strict(_: Model<Strict>) {}
+
+    #[test]
+    #[should_panic(expected = "models no `Router::model` registers: `/api/strict` uses `strict`")]
+    fn an_endpoint_using_an_unregistered_model_fails_the_build() {
+        let api = Router::new().route("/strict", strict);
+        let _ = axum::Router::from(Router::new().nest("/api", api));
+    }
+
+    #[test]
+    #[should_panic(expected = "a model named `strict` is already registered")]
+    fn a_model_is_registered_once() {
+        let _ = Router::<()>::new().model::<Strict>().model::<Strict>();
+    }
+
+    #[test]
+    #[should_panic(expected = "in the settings of the model `strict`")]
+    fn a_models_settings_must_read() {
+        let config = LoadedConfig::from_toml("[models.strict]\ntxt = \"typo\"").unwrap();
+        let router = Router::new().model::<Strict>().config(&config).unwrap();
+        let _ = axum::Router::from(router);
+    }
+
+    #[test]
+    #[should_panic(expected = "[models] names models that are not registered: [\"ehco\"]")]
+    fn configured_models_must_be_registered() {
+        let config = LoadedConfig::from_toml("[models.ehco]\ntext = \"typo\"").unwrap();
+        let router = Router::new().model::<Strict>().config(&config).unwrap();
+        let _ = axum::Router::from(router);
+    }
+
+    #[test]
+    #[should_panic(expected = "registered models load on a tokio runtime")]
+    fn models_load_on_a_tokio_runtime() {
+        let _ = axum::Router::from(Router::new().model::<Strict>());
+    }
+
+    #[test]
+    #[should_panic(expected = "are the section `elsewhere`, not `models.misplaced`")]
+    fn a_models_settings_are_its_section() {
+        #[derive(Clone, Deserialize)]
+        struct MisplacedConfig {}
+
+        impl Config for MisplacedConfig {
+            const SECTION: &str = "elsewhere";
+        }
+
+        impl ModelConfig for MisplacedConfig {
+            const NAME: &str = "misplaced";
+        }
+
+        struct Misplaced;
+
+        impl Load for Misplaced {
+            type Config = MisplacedConfig;
+
+            async fn load(_: MisplacedConfig) -> Result<Self> {
+                tokio::task::yield_now().await;
+                Ok(Self)
+            }
+        }
+
+        let _ = Router::<()>::new().model::<Misplaced>();
+    }
+
+    #[test]
+    #[should_panic(expected = "missing field `weights`")]
+    fn a_required_setting_fails_the_build() {
+        #[derive(Clone, Deserialize)]
+        struct WeightedConfig {
+            #[expect(dead_code, reason = "only its absence is tested")]
+            weights: String,
+        }
+
+        impl Config for WeightedConfig {
+            const SECTION: &str = "models.weighted";
+        }
+
+        impl ModelConfig for WeightedConfig {
+            const NAME: &str = "weighted";
+        }
+
+        struct Weighted;
+
+        impl Load for Weighted {
+            type Config = WeightedConfig;
+
+            async fn load(_: WeightedConfig) -> Result<Self> {
+                tokio::task::yield_now().await;
+                Ok(Self)
+            }
+        }
+
+        let _ = axum::Router::from(Router::new().model::<Weighted>());
+    }
+}

@@ -22,7 +22,7 @@ use super::schedule::{Adaptive, Fixed, Schedule, ScheduleExt as _, WarmUp};
 use crate::config::RouterConfig;
 use crate::endpoint::{Endpoint, EndpointRoutes, IntoEndpoint};
 use crate::extract::{FromRequest, Model, State};
-use crate::model::{Load, Models};
+use crate::model::{Load, Registry};
 use crate::openapi::{self};
 use crate::response::IntoResponse;
 use crate::sealed::Spec;
@@ -178,7 +178,7 @@ impl<F, T> Batched<F, T> {
     fn batcher<S>(
         &self,
         state: &S,
-        models: Option<&Models>,
+        registry: Option<&Registry>,
         route: &str,
         config: Option<&RouterConfig>,
     ) -> Batcher<F::Input, F::Output>
@@ -189,11 +189,11 @@ impl<F, T> Batched<F, T> {
         self.batcher
             .get_or_init(|| {
                 let layer = self.configure(self.layer.cast().name(route), route, config);
-                let models = models.cloned().unwrap_or_default();
+                let registry = registry.cloned().unwrap_or_default();
                 let batcher = self
                     .function
                     .clone()
-                    .into_batcher(state.clone(), models, layer);
+                    .into_batcher(state.clone(), registry, layer);
                 Box::new(batcher)
             })
             .downcast_ref::<Batcher<F::Input, F::Output>>()
@@ -321,8 +321,8 @@ where
             let extensions = request.extensions();
             let route = crate::telemetry::route(extensions.get::<MatchedPath>());
             let config = extensions.get::<Arc<RouterConfig>>().map(AsRef::as_ref);
-            let models = extensions.get::<Models>();
-            let mut batcher = self.0.batcher(&state, models, route, config);
+            let registry = extensions.get::<Registry>();
+            let mut batcher = self.0.batcher(&state, registry, route, config);
             let input = match F::Input::from_request(request, &state).await {
                 Ok(input) => input,
                 Err(rejection) => return axum::response::IntoResponse::into_response(rejection),
@@ -349,12 +349,12 @@ pub trait BatchFn<T, S>: Clone + Send + Sync + 'static {
     type Output: Send + 'static;
 
     /// Starts a batcher that runs this function with `state` and the
-    /// application's `models`.
+    /// application's `registry`.
     #[doc(hidden)]
     fn into_batcher(
         self,
         state: S,
-        models: Models,
+        registry: Registry,
         layer: BatchLayer<Self::Input, Self::Output>,
     ) -> Batcher<Self::Input, Self::Output>;
 
@@ -376,7 +376,12 @@ where
     type Input = In;
     type Output = R::Item;
 
-    fn into_batcher(self, _: S, _: Models, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+    fn into_batcher(
+        self,
+        _: S,
+        _: Registry,
+        layer: BatchLayer<In, R::Item>,
+    ) -> Batcher<In, R::Item> {
         layer.layer(tower::service_fn(move |inputs: Vec<In>| {
             let function = self.clone();
             async move { Ok::<_, Infallible>(function(Batch(inputs)).await) }
@@ -400,7 +405,7 @@ where
     fn into_batcher(
         self,
         state: S,
-        _: Models,
+        _: Registry,
         layer: BatchLayer<In, R::Item>,
     ) -> Batcher<In, R::Item> {
         layer.layer(tower::service_fn(move |inputs: Vec<In>| {
@@ -421,7 +426,12 @@ where
     type Input = In;
     type Output = R::Item;
 
-    fn into_batcher(self, _: S, _: Models, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+    fn into_batcher(
+        self,
+        _: S,
+        _: Registry,
+        layer: BatchLayer<In, R::Item>,
+    ) -> Batcher<In, R::Item> {
         let function = self.0;
         layer.layer(blocking(move |inputs: Vec<In>| function(Batch(inputs))))
     }
@@ -442,7 +452,7 @@ where
     fn into_batcher(
         self,
         state: S,
-        _: Models,
+        _: Registry,
         layer: BatchLayer<In, R::Item>,
     ) -> Batcher<In, R::Item> {
         let function = self.0;
@@ -468,13 +478,13 @@ where
     fn into_batcher(
         self,
         _: S,
-        models: Models,
+        registry: Registry,
         layer: BatchLayer<In, R::Item>,
     ) -> Batcher<In, R::Item> {
         layer.layer(tower::service_fn(move |inputs: Vec<In>| {
             let function = self.clone();
             // A model still loading fails the whole batch.
-            let model = Model::<M>::from_models(Some(&models));
+            let model = Model::<M>::from_registry(Some(&registry));
             async move { Ok::<_, Error>(function(model?, Batch(inputs)).await) }
         }))
     }
@@ -499,12 +509,12 @@ where
     fn into_batcher(
         self,
         _: S,
-        models: Models,
+        registry: Registry,
         layer: BatchLayer<In, R::Item>,
     ) -> Batcher<In, R::Item> {
         let function = self.0;
         layer.layer(blocking(move |inputs: Vec<In>| {
-            Model::<M>::from_models(Some(&models)).map(|model| function(model, Batch(inputs)))
+            Model::<M>::from_registry(Some(&registry)).map(|model| function(model, Batch(inputs)))
         }))
     }
 

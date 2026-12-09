@@ -23,7 +23,7 @@ struct Sentiment {
 }
 
 /// Its settings, `[models.sentiment]`, which name it: none yet.
-#[derive(Deserialize, Config)]
+#[derive(Clone, Deserialize, Config)]
 #[config(model)]
 struct SentimentConfig {}
 

@@ -7,7 +7,7 @@ use axum::http::request::Parts;
 use twite_core::{Error, Result};
 
 use super::FromRequestParts;
-use crate::model::{Load, ModelHandle, Models};
+use crate::model::{Load, Loaded, Registry};
 use crate::sealed::{Sealed, Spec};
 
 /// A model the application registered, once it is loaded.
@@ -20,12 +20,16 @@ use crate::sealed::{Sealed, Spec};
 /// [`MODEL_LOADING`](crate::model::MODEL_LOADING); once it failed to load,
 /// an [`Internal`](twite_core::ErrorKind::Internal) error with the code
 /// [`MODEL_FAILED`](crate::model::MODEL_FAILED). See [models](crate::model).
-pub struct Model<M>(ModelHandle<M>);
+///
+/// It keeps the instance it was given for the whole request: a
+/// [reload](crate::model::Models::reload) in the meantime serves the next
+/// requests, and this one finishes on the instance it started with.
+pub struct Model<M>(Loaded<M>);
 
 impl<M: Load> Model<M> {
-    /// The model from the application's models, if registered and loaded.
-    pub(crate) fn from_models(models: Option<&Models>) -> Result<Self> {
-        let handle = models.and_then(Models::get::<M>).ok_or_else(|| {
+    /// The model from the application's registry, if registered and loaded.
+    pub(crate) fn from_registry(registry: Option<&Registry>) -> Result<Self> {
+        let handle = registry.and_then(Registry::get::<M>).ok_or_else(|| {
             // Building the application checks that every endpoint's model
             // is registered, so this is a model outside of it.
             Error::internal(format!(
@@ -37,13 +41,20 @@ impl<M: Load> Model<M> {
     }
 }
 
+impl<M> Model<M> {
+    /// Which instance of the model this is: 1 for the first, and one more for
+    /// each [reload](crate::model::Models::reload).
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.0.generation
+    }
+}
+
 impl<M: Load> Deref for Model<M> {
     type Target = M;
 
     fn deref(&self) -> &M {
-        self.0
-            .get()
-            .expect("a `Model` is only made from a loaded handle")
+        &self.0.model
     }
 }
 
@@ -71,7 +82,7 @@ where
     S: Send + Sync,
 {
     fn from_request_parts(parts: &mut Parts, _: &S) -> impl Future<Output = Result<Self>> + Send {
-        std::future::ready(Self::from_models(parts.extensions.get::<Models>()))
+        std::future::ready(Self::from_registry(parts.extensions.get::<Registry>()))
     }
 
     fn describe(spec: &mut Spec<'_>) {

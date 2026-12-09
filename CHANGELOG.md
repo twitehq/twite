@@ -129,7 +129,17 @@ and this project adheres to
     if an endpoint uses a model nobody registers, a model's settings do not
     read, or `[models]` names an unregistered model. Until a model is ready,
     requests get `model_loading`, and if it fails, `model_failed`, with the
-    cause logged once;
+    cause logged once. `model::Models`, from `Router::models()` or as
+    an extractor, swaps a model's weights without downtime:
+    `reload::<M>()`, with the current settings, and
+    `reload_with::<M>(settings)` load a new instance
+    with the optional `Load::reload` (a full `load` by default) while the
+    current one serves, warm it up and switch; running requests finish on
+    their instance, which is freed on a blocking thread after the last;
+    a failed reload keeps the current one; one reload runs at a time
+    (`409 model_reloading`). `Model::generation` numbers the instances, and
+    the `twite.model.generation` and `twite.model.reloads` metrics follow
+    them;
   - `response::sse::Sse<T>` (Server-Sent Events, with `sse::Event` and
     `sse::End`) and `response::ndjson::Ndjson<T>` (newline-delimited JSON) responses
     from a stream of results of `T`. An error before the first item is an ordinary error
