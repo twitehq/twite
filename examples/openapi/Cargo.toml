@@ -14,7 +14,7 @@ name = "example-openapi"
 path = "main.rs"
 
 [dependencies]
-twite = { workspace = true }
+twite = { workspace = true, features = ["scalar"] }
 
 schemars = { workspace = true }
 serde = { workspace = true }

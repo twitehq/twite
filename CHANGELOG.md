@@ -63,8 +63,11 @@ and this project adheres to
     endpoints' types with aide and schemars: a handler's arguments implement
     `OperationInput` and its response `OperationOutput`, and JSON types
     derive `schemars::JsonSchema`. `Router::openapi(OpenApi::new(..))`, an
-    application setting, serves it at `/openapi.json` and, with the `scalar`
-    feature (on by default in `twite`), a page to browse it at `/docs`.
+    application setting, serves it at `/openapi.json` and, with a UI feature,
+    a page to browse it at `/docs`: `scalar`, `swagger` or `redoc`, each
+    built into the binary, none by default, and only one at a time, which
+    the application picks (builds with every feature, such as docs.rs's,
+    set `--cfg twite_any_ui`).
     Batch endpoints document one item, task endpoints their `202 Accepted`
     answer and task routes, and every endpoint the errors of its limits;
     `summary`, `description` and `tag` set an endpoint's text. Multipart

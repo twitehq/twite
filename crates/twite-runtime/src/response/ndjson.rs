@@ -77,10 +77,24 @@ impl<T: JsonSchema> OperationOutput for Ndjson<T> {
     type Inner = T;
 
     fn operation_response(ctx: &mut GenContext, _: &mut Operation) -> Option<spec::Response> {
+        // A failure after the first item ends the stream with an error line.
+        let item = ctx.schema.subschema_for::<T>().to_value();
+        let error = ctx.schema.subschema_for::<Error>().to_value();
+        let line = schemars::json_schema!({
+            "anyOf": [
+                item,
+                {
+                    "type": "object",
+                    "properties": {"error": error},
+                    "required": ["error"],
+                },
+            ],
+        });
         Some(openapi::content_response(
-            ctx.schema.subschema_for::<T>(),
+            line,
             "application/x-ndjson",
-            "Newline-delimited JSON, each line a value of this schema.",
+            "Newline-delimited JSON, one item per line; a failure after the first \
+             item ends the stream with an `{\"error\": …}` line.",
         ))
     }
 

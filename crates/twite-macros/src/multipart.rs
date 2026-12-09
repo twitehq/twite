@@ -51,6 +51,7 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let reads = fields.iter().map(|field| field.read(&private));
     let values = fields.iter().map(|field| field.value(&private));
     let parts = fields.iter().map(|field| field.schema(&private));
+    let deny_unknown_fields = container.deny_unknown_fields;
     let content_types = fields.iter().map(|field| field.content_types(&private));
 
     Ok(quote! {
@@ -72,7 +73,7 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             fn schema(
                 generator: &mut #private::SchemaGenerator,
             ) -> #private::Schema {
-                #private::form(::std::vec![#(#parts),*])
+                #private::form(::std::vec![#(#parts),*], #deny_unknown_fields)
             }
 
             fn content_types() -> ::std::vec::Vec<#private::PartContentTypes> {

@@ -27,6 +27,8 @@ repository = "https://github.com/twitehq/twite"
 # The whole of `clippy::pedantic` is denied.
 [workspace.lints.rust]
 missing_docs = "deny"
+# `twite_any_ui` lets builds with every feature enable several UI features.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(twite_any_ui)"] }
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }

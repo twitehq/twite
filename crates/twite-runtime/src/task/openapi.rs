@@ -22,37 +22,7 @@ struct TaskId {
 pub(super) fn operations(path: &str, inner: &Documented) -> (Documented, Vec<Documented>) {
     let [task, result, cancel, retry] = route_paths(path);
 
-    let submit = inner.clone().map(|ctx, operation| {
-        // The handler, and its extractors, run later: their responses are the
-        // task's result, answered at once only with `Prefer: wait=` and a task
-        // that finished in time.
-        if let Some(responses) = &mut operation.responses {
-            let condition = "With `Prefer: wait=`, the task's result if it finished in time:";
-            for response in responses
-                .responses
-                .values_mut()
-                .chain(responses.default.as_mut())
-            {
-                if let ReferenceOr::Item(response) = response {
-                    response.description = format!("{condition} {}", response.description);
-                }
-            }
-        }
-        // Merged with the handler's own `202`, a result with `Prefer: wait=`.
-        let accepted = openapi::json_response::<TaskInfo>(
-            ctx,
-            "The task was accepted: follow it at the `Location` header.",
-        );
-        openapi::merge_response(operation, Some(StatusCode::Code(202)), accepted);
-        openapi::add_errors(
-            ctx,
-            operation,
-            &[
-                (400, "The `Idempotency-Key` is invalid."),
-                (422, "The `Idempotency-Key` was used for another request."),
-            ],
-        );
-    });
+    let submit = inner.clone().map(submitted);
 
     let status = route(inner, "get", &task, |ctx, operation| {
         operation.summary = Some("A task's status".to_owned());
@@ -67,17 +37,17 @@ pub(super) fn operations(path: &str, inner: &Documented) -> (Documented, Vec<Doc
             "The task, with `Retry-After` until it finishes.",
         );
     });
-    let delete = route(inner, "delete", &task, |ctx, operation| {
+    let delete = route(inner, "delete", &task, |_, operation| {
         operation.summary = Some("Removes a task".to_owned());
         openapi::set_response(
             operation,
             Some(StatusCode::Code(204)),
             Response {
-                description: "The task was removed.".to_owned(),
+                description: "The task was removed, and cancelled if it had not finished."
+                    .to_owned(),
                 ..Response::default()
             },
         );
-        openapi::add_errors(ctx, operation, &[(409, "The task has not finished.")]);
     });
     let result = {
         let inner = inner.clone();
@@ -95,6 +65,7 @@ pub(super) fn operations(path: &str, inner: &Documented) -> (Documented, Vec<Doc
                 operation,
                 &[(409, "The task has not finished, or was cancelled.")],
             );
+            task_errors(ctx, operation);
         })
     };
     let cancel = route(inner, "post", &cancel, |ctx, operation| {
@@ -123,6 +94,57 @@ pub(super) fn operations(path: &str, inner: &Documented) -> (Documented, Vec<Doc
     (submit, vec![status, delete, result, cancel, retry])
 }
 
+/// A task endpoint's own operation, from its handler's: it accepts the
+/// task, and answers with its result only with `Prefer: wait=`.
+fn submitted(ctx: &mut GenContext, operation: &mut Operation) {
+    // The handler, and its extractors, run later: their responses are the
+    // task's result, answered at once only with `Prefer: wait=` and a task
+    // that finished in time.
+    if let Some(responses) = &mut operation.responses {
+        let condition = "With `Prefer: wait=`, the task's result if it finished in time:";
+        for response in responses
+            .responses
+            .values_mut()
+            .chain(responses.default.as_mut())
+        {
+            if let ReferenceOr::Item(response) = response {
+                response.description = format!("{condition} {}", response.description);
+            }
+        }
+    }
+    // So are the errors the task can end with.
+    openapi::add_errors(
+        ctx,
+        operation,
+        &[
+            (
+                500,
+                "With `Prefer: wait=`, a task whose handler panicked, or whose result was \
+                 too large to keep.",
+            ),
+            (
+                503,
+                "With `Prefer: wait=`, a task the server stopped before it finished.",
+            ),
+            (504, "With `Prefer: wait=`, a task that ran out of time."),
+        ],
+    );
+    // Merged with the handler's own `202`, a result with `Prefer: wait=`.
+    let accepted = openapi::json_response::<TaskInfo>(
+        ctx,
+        "The task was accepted: follow it at the `Location` header.",
+    );
+    openapi::merge_response(operation, Some(StatusCode::Code(202)), accepted);
+    openapi::add_errors(
+        ctx,
+        operation,
+        &[
+            (400, "The `Idempotency-Key` is invalid."),
+            (422, "The `Idempotency-Key` was used for another request."),
+        ],
+    );
+}
+
 /// A task route's operation: the endpoint's path parameters and the task id,
 /// then what `build` adds, and the error for an unknown task.
 fn route(
@@ -133,8 +155,8 @@ fn route(
 ) -> Documented {
     let inner = inner.clone();
     Documented::new(method, path, move |ctx| {
+        let mut inner = inner.generate(ctx);
         let parameters = inner
-            .generate(ctx)
             .parameters
             .into_iter()
             .filter(|parameter| matches!(parameter, ReferenceOr::Item(Parameter::Path { .. })))
@@ -143,6 +165,12 @@ fn route(
             parameters,
             ..Operation::default()
         };
+        // The endpoint's own path values, which its path names.
+        if let Some(schemas) = inner.extensions.shift_remove(openapi::PATH_SCHEMAS) {
+            operation
+                .extensions
+                .insert(openapi::PATH_SCHEMAS.to_owned(), schemas);
+        }
         Path::<TaskId>::operation_input(ctx, &mut operation);
         build(ctx, &mut operation);
         openapi::add_errors(
@@ -152,6 +180,23 @@ fn route(
         );
         operation
     })
+}
+
+/// Adds the errors a task can end with besides its handler's: a panic or a
+/// result too large to keep, the server stopping, and running out of time.
+fn task_errors(ctx: &mut GenContext, operation: &mut Operation) {
+    openapi::add_errors(
+        ctx,
+        operation,
+        &[
+            (
+                500,
+                "The task's handler panicked, or its result was too large to keep.",
+            ),
+            (503, "The server stopped before the task finished."),
+            (504, "The task did not finish in time."),
+        ],
+    );
 }
 
 /// Sets a response of a task's [`TaskInfo`].

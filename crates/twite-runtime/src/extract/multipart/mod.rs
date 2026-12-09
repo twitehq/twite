@@ -579,9 +579,10 @@ pub mod __private {
         pub repeated: bool,
     }
 
-    /// The schema of a form of `parts`.
+    /// The schema of a form of `parts`, closed to others if it denies
+    /// unknown fields.
     #[must_use]
-    pub fn form(parts: Vec<Part>) -> Schema {
+    pub fn form(parts: Vec<Part>, deny_unknown_fields: bool) -> Schema {
         let mut properties = serde_json::Map::new();
         let mut required = Vec::new();
         for part in parts {
@@ -595,11 +596,15 @@ pub mod __private {
             };
             properties.insert(part.name.to_owned(), schema.to_value());
         }
-        schemars::json_schema!({
+        let mut schema = schemars::json_schema!({
             "type": "object",
             "properties": properties,
             "required": required,
-        })
+        });
+        if deny_unknown_fields {
+            schema.insert("additionalProperties".to_owned(), false.into());
+        }
+        schema
     }
 
     #[must_use]
@@ -787,6 +792,22 @@ mod tests {
 
         fn app() -> axum::Router {
             Router::new().route("/transcribe", transcribe).into()
+        }
+
+        #[test]
+        fn a_form_denying_unknown_fields_is_closed() {
+            #[derive(FromMultipart)]
+            #[multipart(crate = "crate", deny_unknown_fields)]
+            struct Strict {
+                #[expect(dead_code, reason = "only its schema is used")]
+                name: String,
+            }
+
+            let mut generator = schemars::SchemaGenerator::default();
+            let strict = Strict::schema(&mut generator);
+            assert_eq!(strict.get("additionalProperties"), Some(&false.into()));
+            let open = Transcribe::schema(&mut generator);
+            assert_eq!(open.get("additionalProperties"), None);
         }
 
         #[test]

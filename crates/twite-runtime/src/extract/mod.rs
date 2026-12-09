@@ -234,7 +234,37 @@ impl<T: JsonSchema> OperationOutput for Json<T> {
 /// Path parameters, the properties of `T`'s schema.
 impl<T: JsonSchema> OperationInput for Path<T> {
     fn operation_input(ctx: &mut GenContext, operation: &mut Operation) {
-        <axum::extract::Path<T> as OperationInput>::operation_input(ctx, operation);
+        let schema = ctx.schema.subschema_for::<T>();
+        let resolved = ctx.resolve_schema(&schema).clone();
+        if resolved.get("properties").is_some() {
+            <axum::extract::Path<T> as OperationInput>::operation_input(ctx, operation);
+            return;
+        }
+        // Other values have no names: the path names them when the document
+        // is made. A tuple's are in order, and a list's or map's values all
+        // have one schema.
+        let schemas = if let Some(serde_json::Value::Array(items)) = resolved.get("prefixItems") {
+            serde_json::Value::Array(items.clone())
+        } else if let Some(each) = resolved
+            .get("items")
+            .or_else(|| resolved.get("additionalProperties"))
+            .filter(|each| each.is_object())
+        {
+            serde_json::json!({"each": each})
+        } else if resolved.get("type").is_some_and(|kind| kind == "object")
+            || ["allOf", "anyOf", "oneOf"]
+                .iter()
+                .any(|keyword| resolved.get(*keyword).is_some())
+        {
+            // An object whose fields are not plain properties, such as a
+            // flattened enum's: its values are documented as strings.
+            return;
+        } else {
+            serde_json::json!([schema.to_value()])
+        };
+        operation
+            .extensions
+            .insert(openapi::PATH_SCHEMAS.to_owned(), schemas);
     }
 
     fn inferred_early_responses(

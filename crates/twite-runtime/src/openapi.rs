@@ -36,10 +36,16 @@
 //!     .openapi(OpenApi::new("embedder", "1.0.0"));
 //! ```
 //!
-//! The application then serves the document at `/openapi.json` and, with the
-//! `scalar` feature, a page to browse it at `/docs`. They are routes of the
-//! router from the call to [`Router::openapi`](crate::Router::openapi) on,
-//! so layers added after it, such as authentication, apply to them too.
+//! The application then serves the document at `/openapi.json` and, with a
+//! UI feature, a page to browse it at `/docs`: `scalar` for
+//! [Scalar](https://scalar.com), `swagger` for
+//! [Swagger UI](https://swagger.io/tools/swagger-ui), or `redoc` for
+//! [`ReDoc`](https://redocly.com/docs/redoc). Each builds its UI into the
+//! binary, so the page works offline, and only one may be enabled: the
+//! application picks it, and libraries built on twite leave them off. They are
+//! routes of the router from the call to
+//! [`Router::openapi`](crate::Router::openapi) on, so layers added after it,
+//! such as authentication, apply to them too.
 //!
 //! Batch endpoints document
 //! one item's request and response, and task endpoints their `202 Accepted`
@@ -76,14 +82,33 @@ use twite_core::Error;
 pub struct OpenApi {
     info: spec::Info,
     path: Cow<'static, str>,
-    #[cfg(feature = "scalar")]
     docs_path: Option<Cow<'static, str>>,
 }
+
+// The UI features are exclusive: only one page is served. The builds with
+// every feature opt out: docs.rs's with `docsrs` for the crate it documents
+// and `twite_any_ui` for the crates it depends on, and the CI's with
+// `twite_any_ui`.
+#[cfg(all(
+    not(any(docsrs, twite_any_ui)),
+    any(
+        all(feature = "scalar", feature = "swagger"),
+        all(feature = "scalar", feature = "redoc"),
+        all(feature = "swagger", feature = "redoc"),
+    ),
+))]
+compile_error!("enable only one of the `scalar`, `swagger` and `redoc` features");
+
+/// Whether a UI feature is enabled, so the page is served.
+const UI: bool = cfg!(any(
+    feature = "scalar",
+    feature = "swagger",
+    feature = "redoc"
+));
 
 impl OpenApi {
     /// Where the page to browse the document is served unless set with
     /// [`docs_path`](Self::docs_path).
-    #[cfg(feature = "scalar")]
     pub const DEFAULT_DOCS_PATH: &str = "/docs";
     /// Where the document is served unless set with [`path`](Self::path).
     pub const DEFAULT_PATH: &str = "/openapi.json";
@@ -97,7 +122,6 @@ impl OpenApi {
                 ..spec::Info::default()
             },
             path: Cow::Borrowed(Self::DEFAULT_PATH),
-            #[cfg(feature = "scalar")]
             docs_path: Some(Cow::Borrowed(Self::DEFAULT_DOCS_PATH)),
         }
     }
@@ -115,8 +139,8 @@ impl OpenApi {
     }
 
     /// Sets where the page to browse the document is served, `/docs` unless
-    /// set, or `None` for no page.
-    #[cfg(feature = "scalar")]
+    /// set, or `None` for no page. There is a page only with a UI feature:
+    /// `scalar`, `swagger` or `redoc`.
     pub fn docs_path(mut self, path: Option<impl Into<Cow<'static, str>>>) -> Self {
         self.docs_path = path.map(Into::into);
         self
@@ -124,10 +148,7 @@ impl OpenApi {
 
     /// The paths of the routes it adds to the application.
     pub(crate) fn paths(&self) -> impl Iterator<Item = &str> + '_ {
-        #[cfg(feature = "scalar")]
-        let docs = self.docs_path.as_deref();
-        #[cfg(not(feature = "scalar"))]
-        let docs: Option<&str> = None;
+        let docs = self.docs_path.as_deref().filter(|_| UI);
         std::iter::once(&*self.path).chain(docs)
     }
 
@@ -150,14 +171,13 @@ impl OpenApi {
             }
         };
         let router = axum::Router::new().route(&self.path, get(serve));
-        #[cfg(feature = "scalar")]
-        let router = match &self.docs_path {
-            Some(docs_path) => {
-                // Relative, so the page works under a prefix the application
-                // is nested or proxied at.
-                let html = aide::scalar::Scalar::new(relative(docs_path, &self.path))
-                    .with_title(&self.info.title)
-                    .html();
+        let Some(docs_path) = &self.docs_path else {
+            return router;
+        };
+        // Relative, so the page works under a prefix the application is
+        // nested or proxied at.
+        match page(&relative(docs_path, &self.path), &self.info.title) {
+            Some(html) => {
                 let html = Bytes::from(html);
                 router.route(
                     docs_path,
@@ -165,8 +185,7 @@ impl OpenApi {
                 )
             }
             None => router,
-        };
-        router
+        }
     }
 
     /// The document of `operations`, as JSON.
@@ -458,10 +477,21 @@ fn template(path: &str) -> String {
     path.replace("{*", "{")
 }
 
-/// Makes every `{name}` in `path` a required path parameter, adding a string
-/// one for those the operation does not document, such as the one a scalar
-/// `Path<u32>` reads: OpenAPI requires every path parameter, and requires it.
+/// The extension where a `Path<T>` whose values have no names, a scalar, a
+/// tuple, a list or a map, leaves their schemas until the path names them:
+/// in order, or `{"each": schema}` for one schema for every value.
+pub(crate) const PATH_SCHEMAS: &str = "x-twite-path-schemas";
+
+/// Makes every `{name}` in `path` a required path parameter, adding the ones
+/// the operation does not document: of the schemas a scalar or tuple
+/// `Path<T>` left in [`PATH_SCHEMAS`], in order, or else strings. OpenAPI
+/// requires every path parameter, and requires it.
 fn add_path_parameters(path: &str, operation: &mut Operation) {
+    let (mut schemas, each) = match operation.extensions.shift_remove(PATH_SCHEMAS) {
+        Some(serde_json::Value::Array(schemas)) => (schemas.into_iter(), None),
+        Some(serde_json::Value::Object(mut each)) => (Vec::new().into_iter(), each.remove("each")),
+        _ => (Vec::new().into_iter(), None),
+    };
     let names = path
         .split('{')
         .skip(1)
@@ -481,6 +511,11 @@ fn add_path_parameters(path: &str, operation: &mut Operation) {
         if documented {
             continue;
         }
+        let schema = schemas
+            .next()
+            .or_else(|| each.clone())
+            .and_then(|schema| schemars::Schema::try_from(schema).ok())
+            .unwrap_or_else(|| schemars::json_schema!({"type": "string"}));
         operation
             .parameters
             .push(ReferenceOr::Item(Parameter::Path {
@@ -490,7 +525,7 @@ fn add_path_parameters(path: &str, operation: &mut Operation) {
                     required: true,
                     deprecated: None,
                     format: ParameterSchemaOrContent::Schema(SchemaObject {
-                        json_schema: schemars::json_schema!({"type": "string"}),
+                        json_schema: schema,
                         example: None,
                         external_docs: None,
                     }),
@@ -504,12 +539,46 @@ fn add_path_parameters(path: &str, operation: &mut Operation) {
     }
 }
 
+/// The page to browse the document at `url`, of the enabled UI feature: if
+/// several are, as in builds with every feature, the first of Scalar, Swagger
+/// UI and `ReDoc`.
+#[cfg(feature = "scalar")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the signature of the `page` without a UI feature"
+)]
+fn page(url: &str, title: &str) -> Option<String> {
+    Some(aide::scalar::Scalar::new(url).with_title(title).html())
+}
+
+/// See the `scalar` one.
+#[cfg(all(feature = "swagger", not(feature = "scalar")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the signature of the `page` without a UI feature"
+)]
+fn page(url: &str, title: &str) -> Option<String> {
+    Some(aide::swagger::Swagger::new(url).with_title(title).html())
+}
+
+/// See the `scalar` one.
+#[cfg(all(feature = "redoc", not(any(feature = "scalar", feature = "swagger"))))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the signature of the `page` without a UI feature"
+)]
+fn page(url: &str, title: &str) -> Option<String> {
+    Some(aide::redoc::Redoc::new(url).with_title(title).html())
+}
+
+/// No page without a UI feature.
+#[cfg(not(any(feature = "scalar", feature = "swagger", feature = "redoc")))]
+fn page(_: &str, _: &str) -> Option<String> {
+    None
+}
+
 /// The URL of `to` relative to the page at `from`, both absolute paths:
 /// `openapi.json` from `/docs`, `../openapi.json` from `/v1/docs`.
-#[cfg_attr(
-    not(any(feature = "scalar", test)),
-    expect(dead_code, reason = "only the docs page links to the document")
-)]
 fn relative(from: &str, to: &str) -> String {
     let from: Vec<&str> = from.trim_start_matches('/').split('/').collect();
     let directories = &from[..from.len() - 1];
@@ -695,6 +764,49 @@ mod tests {
         Ok(pair.pair.1)
     }
 
+    async fn pair(Path((number, name)): Path<(u32, String)>) -> String {
+        format!("{number} {name}")
+    }
+
+    async fn listed(Path(values): Path<Vec<u32>>) -> String {
+        format!("{values:?}")
+    }
+
+    async fn mapped(Path(values): Path<std::collections::HashMap<String, u32>>) -> String {
+        format!("{}", values.len())
+    }
+
+    /// A key that is either of two shapes.
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(untagged)]
+    enum Key {
+        Id { id: u32 },
+        Name { name: String },
+    }
+
+    /// A lookup whose fields are a flattened enum's.
+    #[derive(Deserialize, JsonSchema)]
+    struct Lookup {
+        #[serde(flatten)]
+        key: Key,
+    }
+
+    async fn lookup(Path(lookup): Path<Lookup>) -> String {
+        match lookup.key {
+            Key::Id { id } => id.to_string(),
+            Key::Name { name } => name,
+        }
+    }
+
+    async fn job(Path(id): Path<u32>) -> String {
+        id.to_string()
+    }
+
+    async fn count() -> twite_core::Result<crate::response::ndjson::Ndjson<u32>> {
+        let items = futures_util::stream::iter([Ok::<_, twite_core::Error>(1)]);
+        crate::response::ndjson::Ndjson::new(items).await
+    }
+
     async fn lengths(Batch(texts): Batch<Json<String>>) -> Batch<Json<usize>> {
         texts.iter().map(|Json(text)| Json(text.len())).collect()
     }
@@ -713,6 +825,12 @@ mod tests {
             .route("/files/{*rest}", file)
             .route("/pages/{page}", page)
             .route("/check", check)
+            .route("/pairs/{number}/{name}", pair)
+            .route("/lookup/{id}", lookup)
+            .route("/listed/{a}/{b}", listed)
+            .route("/mapped/{c}/{d}", mapped)
+            .route("/jobs/{id}", task(job))
+            .route("/count", count)
             .nest("/users", users)
             .openapi(OpenApi::new("embedder", "1.0.0").description("Embeds texts."))
             .into();
@@ -867,6 +985,10 @@ mod tests {
         assert_eq!(task["get"]["parameters"][0]["name"], "task_id");
         assert_eq!(task["get"]["parameters"][1]["name"], "wait");
         assert!(task["delete"]["responses"]["204"].is_object());
+        assert!(
+            task["delete"]["responses"]["409"].is_null(),
+            "deleting an unfinished task cancels it"
+        );
         assert!(task["get"]["responses"]["404"].is_object());
 
         let result = &document["paths"]["/summarize/tasks/{task_id}/result"]["get"];
@@ -880,6 +1002,25 @@ mod tests {
             result["responses"]["422"].is_object(),
             "the handler's extractor"
         );
+        for status in ["500", "503", "504"] {
+            assert!(
+                result["responses"][status].is_object(),
+                "a task's own {status}"
+            );
+        }
+        // The task's own errors, phrased for `Prefer: wait=`, not as a
+        // result that finished in time.
+        for status in ["500", "503", "504"] {
+            let description = submit["responses"][status]["description"].as_str().unwrap();
+            assert!(
+                description.starts_with("With `Prefer: wait=`, a task"),
+                "{description}"
+            );
+            assert!(
+                !description.contains("if it finished in time"),
+                "{description}"
+            );
+        }
         assert!(
             task["get"]["responses"]["503"].is_object(),
             "within the application's limits"
@@ -909,10 +1050,53 @@ mod tests {
     async fn scalar_path_parameters_and_repeated_ids_are_documented() {
         let document = document().await;
 
-        // A `Path<u32>` has no property names: the path's name is used.
+        // A `Path<u32>` has no property names: the path's name is used, with
+        // the value's schema.
         let item = &document["paths"]["/items/{id}"]["post"];
         assert_eq!(item["parameters"][0]["name"], "id");
         assert_eq!(item["parameters"][0]["in"], "path");
+        assert_eq!(item["parameters"][0]["schema"]["type"], "integer");
+
+        // A tuple's values, in the path's order.
+        let pair = &document["paths"]["/pairs/{number}/{name}"]["post"]["parameters"];
+        assert_eq!(pair[0]["name"], "number");
+        assert_eq!(pair[0]["schema"]["type"], "integer");
+        assert_eq!(pair[1]["name"], "name");
+        assert_eq!(pair[1]["schema"]["type"], "string");
+
+        // A list's or map's values all have one schema, whatever their names.
+        for (path, names) in [
+            ("/listed/{a}/{b}", ["a", "b"]),
+            ("/mapped/{c}/{d}", ["c", "d"]),
+        ] {
+            let parameters = &document["paths"][path]["post"]["parameters"];
+            for (index, name) in names.iter().enumerate() {
+                assert_eq!(parameters[index]["name"], *name, "{path}");
+                assert_eq!(parameters[index]["schema"]["type"], "integer", "{path}");
+            }
+        }
+
+        // An object whose fields are not plain properties: strings, not its
+        // whole schema on one parameter.
+        let lookup = &document["paths"]["/lookup/{id}"]["post"]["parameters"];
+        assert_eq!(lookup[0]["name"], "id");
+        assert_eq!(lookup[0]["schema"]["type"], "string");
+
+        // A task's routes keep its endpoint's path values.
+        let status = &document["paths"]["/jobs/{id}/tasks/{task_id}"]["get"]["parameters"];
+        let id = status
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|parameter| parameter["name"] == "id")
+            .unwrap();
+        assert_eq!(id["schema"]["type"], "integer");
+        assert!(
+            !serde_json::to_string(&document)
+                .unwrap()
+                .contains(super::PATH_SCHEMAS),
+            "the extension does not leak"
+        );
 
         assert_eq!(
             document["paths"]["/text-to-speech"]["post"]["operationId"],
@@ -978,6 +1162,18 @@ mod tests {
                 .unwrap()
                 .contains("A rule was broken."),
             "{rejected}"
+        );
+    }
+
+    #[tokio::test]
+    async fn streams_document_their_error_line() {
+        let document = document().await;
+        let line = &document["paths"]["/count"]["post"]["responses"]["200"]["content"]["application/x-ndjson"]
+            ["schema"]["anyOf"];
+        assert_eq!(line[0]["type"], "integer");
+        assert_eq!(
+            line[1]["properties"]["error"]["$ref"],
+            "#/components/schemas/Error"
         );
     }
 
@@ -1071,6 +1267,23 @@ mod tests {
         let either = schema.json_schema.get("anyOf").unwrap().as_array().unwrap();
         assert_eq!(either.len(), 2, "the handler's body and the overload error");
         assert!(busy.description.contains("Or: The service is unavailable"));
+    }
+
+    #[tokio::test]
+    async fn the_docs_page_is_served_with_a_ui_feature() {
+        let app: axum::Router = Router::new()
+            .route("/embed", embed)
+            .openapi(OpenApi::new("embedder", "1.0.0"))
+            .into();
+        let reply = testing::get(&app, "/docs").await;
+
+        if super::UI {
+            assert_eq!(reply.status, StatusCode::OK);
+            let page = reply.body.as_str().unwrap();
+            assert!(page.contains("openapi.json"), "links to the document");
+        } else {
+            assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        }
     }
 
     #[test]

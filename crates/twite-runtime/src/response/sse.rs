@@ -179,7 +179,10 @@ impl<T: JsonSchema> OperationOutput for Sse<T> {
         Some(openapi::content_response(
             ctx.schema.subschema_for::<T>(),
             "text/event-stream",
-            "Server-Sent Events, each message's data a JSON value of this schema.",
+            "Server-Sent Events: a message per item, its data a JSON value of this schema. \
+             A failure after the first item ends the stream with an `error` event, its \
+             data an error as `kind`, `code` and `message`; otherwise it ends with its \
+             end message, `event: done` unless set otherwise.",
         ))
     }
 
