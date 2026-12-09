@@ -213,7 +213,8 @@ pub trait FromMultipart: Sized + Send {
     }
 
     /// The content types the form's parts accept, for the parts that
-    /// restrict them, in the OpenAPI document. None unless implemented.
+    /// restrict them or are read as one, such as JSON, in the OpenAPI
+    /// document. None unless implemented.
     #[must_use]
     fn content_types() -> Vec<PartContentTypes> {
         Vec::new()
@@ -476,6 +477,13 @@ pub trait FromField: Sized + Send {
         let _ = generator;
         json_schema!({})
     }
+
+    /// The content type the part is read as, in the OpenAPI document, such
+    /// as `application/json` for a [`Json`] part. None unless implemented.
+    #[must_use]
+    fn content_type() -> Option<&'static str> {
+        None
+    }
 }
 
 impl FromField for String {
@@ -505,6 +513,10 @@ impl<T: DeserializeOwned + JsonSchema + Send> FromField for Json<T> {
 
     fn schema(generator: &mut SchemaGenerator) -> Schema {
         generator.subschema_for::<T>()
+    }
+
+    fn content_type() -> Option<&'static str> {
+        Some("application/json")
     }
 }
 
@@ -540,6 +552,22 @@ pub mod __private {
 
     use super::{DUPLICATE_FIELD, Error, MISSING_FIELD, UNKNOWN_FIELD};
     pub use super::{Field, Fields, FromField, FromMultipart, PartContentTypes};
+
+    /// The content types of the part `part`: the ones it accepts, if it
+    /// restricts them, or else the one its type is read as, if any.
+    #[must_use]
+    pub fn part_content_types(
+        part: &'static str,
+        accepted: &[&'static str],
+        read_as: Option<&'static str>,
+    ) -> Option<PartContentTypes> {
+        let accepted = if accepted.is_empty() {
+            vec![read_as?]
+        } else {
+            accepted.to_vec()
+        };
+        Some(PartContentTypes { part, accepted })
+    }
 
     /// A part of a form's schema.
     pub struct Part {
@@ -782,7 +810,12 @@ mod tests {
                 json!(["audio", "temperature", "options"])
             );
             assert_eq!(form["encoding"]["audio"]["contentType"], "audio/*");
+            assert_eq!(
+                form["encoding"]["options"]["contentType"], "application/json",
+                "read as JSON"
+            );
             assert!(form["encoding"]["image"].is_null(), "unrestricted");
+            assert!(form["encoding"]["language"].is_null(), "plain text");
         }
 
         fn audio() -> Part {

@@ -58,6 +58,9 @@ pub(super) fn operations(path: &str, inner: &Documented) -> (Documented, Vec<Doc
     let status = route(inner, "get", &task, |ctx, operation| {
         operation.summary = Some("A task's status".to_owned());
         Query::<StatusQuery>::operation_input(ctx, operation);
+        for (status, response) in Query::<StatusQuery>::inferred_early_responses(ctx, operation) {
+            openapi::set_response(operation, status, response);
+        }
         set_info(
             ctx,
             operation,

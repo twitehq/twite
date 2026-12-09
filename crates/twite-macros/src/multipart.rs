@@ -51,9 +51,7 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let reads = fields.iter().map(|field| field.read(&private));
     let values = fields.iter().map(|field| field.value(&private));
     let parts = fields.iter().map(|field| field.schema(&private));
-    let content_types = fields
-        .iter()
-        .filter_map(|field| field.content_types(&private));
+    let content_types = fields.iter().map(|field| field.content_types(&private));
 
     Ok(quote! {
         #[automatically_derived]
@@ -78,7 +76,7 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             }
 
             fn content_types() -> ::std::vec::Vec<#private::PartContentTypes> {
-                ::std::vec![#(#content_types),*]
+                [#(#content_types),*].into_iter().flatten().collect()
             }
         }
     })
@@ -250,18 +248,19 @@ impl Field {
         }
     }
 
-    /// The part's accepted content types, if it restricts them.
-    fn content_types(&self, private: &TokenStream) -> Option<TokenStream> {
+    /// The part's content types: the ones it accepts, or the one its type
+    /// is read as.
+    fn content_types(&self, private: &TokenStream) -> TokenStream {
         let part = &self.part;
+        let inner = &self.inner;
         let accepted = &self.content_types;
-        (!accepted.is_empty()).then(|| {
-            quote! {
-                #private::PartContentTypes {
-                    part: #part,
-                    accepted: ::std::vec![#(#accepted),*],
-                }
-            }
-        })
+        quote! {
+            #private::part_content_types(
+                #part,
+                &[#(#accepted),*],
+                <#inner as #private::FromField>::content_type(),
+            )
+        }
     }
 
     /// The field in the struct expression, from its variable.

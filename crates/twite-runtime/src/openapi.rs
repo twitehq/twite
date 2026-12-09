@@ -181,6 +181,14 @@ impl OpenApi {
         // generated here, on one thread, at once.
         let mut ids = HashSet::new();
         let operations: Vec<_> = in_context(|ctx| {
+            // Schemas in OpenAPI 3.1's dialect, JSON Schema 2020-12, such as
+            // `prefixItems` for a tuple, collected as components.
+            ctx.schema = schemars::SchemaGenerator::new(
+                schemars::generate::SchemaSettings::draft2020_12().with(|settings| {
+                    settings.inline_subschemas = false;
+                    settings.definitions_path = "#/components/schemas/".into();
+                }),
+            );
             operations
                 .into_iter()
                 .map(|documented| {
@@ -293,13 +301,55 @@ where
     let mut operation = Operation::default();
     I::operation_input(ctx, &mut operation);
     for (status, response) in O::inferred_responses(ctx, &mut operation) {
-        set_response(&mut operation, status, response);
+        merge_response(&mut operation, status, response);
     }
-    // An extractor's errors come first: the handler never runs.
+    // An extractor's errors, when the handler does not run, may share a status
+    // with the handler's own: both are documented.
     for (status, response) in I::inferred_early_responses(ctx, &mut operation) {
-        set_response(&mut operation, status, response);
+        merge_response(&mut operation, status, response);
     }
     operation
+}
+
+/// Adds a response for `status`, or the default response, merged with the
+/// one the operation has: both descriptions, and for a content type both
+/// have, either schema.
+pub(crate) fn merge_response(
+    operation: &mut Operation,
+    status: Option<spec::StatusCode>,
+    response: Response,
+) {
+    let responses = operation.responses.get_or_insert_with(Default::default);
+    let existing = match &status {
+        Some(status) => responses.responses.get_mut(status),
+        None => responses.default.as_mut(),
+    };
+    let Some(ReferenceOr::Item(existing)) = existing else {
+        return set_response(operation, status, response);
+    };
+    if *existing == response {
+        return;
+    }
+    if existing.description != response.description {
+        existing.description = format!("{} Or: {}", existing.description, response.description);
+    }
+    for (content_type, media) in response.content {
+        match existing.content.get_mut(&content_type) {
+            Some(current) => {
+                if let (Some(current), Some(added)) = (&mut current.schema, media.schema)
+                    && current.json_schema != added.json_schema
+                {
+                    let either = schemars::json_schema!({
+                        "oneOf": [current.json_schema.clone(), added.json_schema],
+                    });
+                    current.json_schema = either;
+                }
+            }
+            None => {
+                existing.content.insert(content_type, media);
+            }
+        }
+    }
 }
 
 /// Sets the response for `status`, or the default response.
@@ -558,6 +608,47 @@ mod tests {
         page.page.to_string()
     }
 
+    /// A rule of the service's own a request broke.
+    #[derive(Serialize, JsonSchema)]
+    struct Rejected {
+        rule: String,
+    }
+
+    impl axum::response::IntoResponse for Rejected {
+        fn into_response(self) -> Response {
+            (StatusCode::UNPROCESSABLE_ENTITY, Json(self)).into_response()
+        }
+    }
+
+    impl super::OperationOutput for Rejected {
+        type Inner = Self;
+
+        fn inferred_responses(
+            ctx: &mut aide::generate::GenContext,
+            _: &mut aide::openapi::Operation,
+        ) -> Vec<(Option<aide::openapi::StatusCode>, aide::openapi::Response)> {
+            vec![(
+                Some(aide::openapi::StatusCode::Code(422)),
+                super::json_response::<Self>(ctx, "A rule was broken."),
+            )]
+        }
+    }
+
+    /// A pair, which is a tuple.
+    #[derive(Deserialize, JsonSchema)]
+    struct Pair {
+        pair: (u32, String),
+    }
+
+    async fn check(Json(pair): Json<Pair>) -> Result<String, Rejected> {
+        if pair.pair.0 == 0 {
+            return Err(Rejected {
+                rule: "positive".to_owned(),
+            });
+        }
+        Ok(pair.pair.1)
+    }
+
     async fn lengths(Batch(texts): Batch<Json<String>>) -> Batch<Json<usize>> {
         texts.iter().map(|Json(text)| Json(text.len())).collect()
     }
@@ -575,6 +666,7 @@ mod tests {
             .route("/text_to_speech_2", embed)
             .route("/files/{*rest}", file)
             .route("/pages/{page}", page)
+            .route("/check", check)
             .nest("/users", users)
             .openapi(OpenApi::new("embedder", "1.0.0").description("Embeds texts."))
             .into();
@@ -717,6 +809,10 @@ mod tests {
         );
 
         let task = &document["paths"]["/summarize/tasks/{task_id}"];
+        assert!(
+            task["get"]["responses"]["400"].is_object(),
+            "an invalid `wait`"
+        );
         assert_eq!(task["get"]["parameters"][0]["name"], "task_id");
         assert_eq!(task["get"]["parameters"][1]["name"], "wait");
         assert!(task["delete"]["responses"]["204"].is_object());
@@ -810,6 +906,53 @@ mod tests {
         let reply = testing::get(&app, "/openapi.json").await;
         assert_eq!(reply.status, StatusCode::OK);
         assert_eq!(reply.headers["x-layered"], "yes");
+    }
+
+    #[tokio::test]
+    async fn schemas_are_json_schema_2020_12_and_errors_are_merged() {
+        let document = document().await;
+
+        // A tuple is `prefixItems`, as OpenAPI 3.1's dialect has it.
+        let pair = &document["components"]["schemas"]["Pair"]["properties"]["pair"];
+        assert_eq!(pair["prefixItems"].as_array().unwrap().len(), 2, "{pair}");
+        assert!(!pair["items"].is_array(), "{pair}");
+
+        // The handler's own 422 and the JSON extractor's are both documented.
+        let rejected = &document["paths"]["/check"]["post"]["responses"]["422"];
+        let either = &rejected["content"]["application/json"]["schema"]["oneOf"];
+        assert_eq!(either.as_array().unwrap().len(), 2, "{rejected}");
+        assert!(
+            rejected["description"]
+                .as_str()
+                .unwrap()
+                .contains("A rule was broken."),
+            "{rejected}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_endpoint_at_the_documents_path_stays_within_the_limits() {
+        async fn slow() -> &'static str {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            "done"
+        }
+        let app: axum::Router = Router::new()
+            .route("/", slow)
+            .limits(crate::endpoint::Limits::new().max_concurrency(1))
+            .openapi(OpenApi::new("slow", "1.0.0").path("/"))
+            .into();
+
+        let requests = (0..2)
+            .map(|_| testing::request(axum::http::Method::POST, "/", None))
+            .collect();
+        let mut statuses: Vec<_> = testing::send_all(&app, requests)
+            .await
+            .into_iter()
+            .map(|reply| reply.status)
+            .collect();
+        statuses.sort_unstable();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE]);
+        assert_eq!(testing::get(&app, "/").await.status, StatusCode::OK);
     }
 
     #[test]
