@@ -619,19 +619,26 @@ fn merge_parameter(parameter: &mut Parameter, other: &Parameter) {
         (&mut data.format, &other.format)
         && schema.json_schema != other.json_schema
     {
-        // A parameter is text, which any string reads as is: a plain string
-        // adds nothing to the other schema, as an integer's `3` reads both
-        // as `"3"` and `3`.
-        let text = schemars::json_schema!({"type": "string"});
-        schema.json_schema = if schema.json_schema == text {
-            other.json_schema.clone()
-        } else if other.json_schema == text {
-            schema.json_schema.clone()
-        } else {
-            schemars::json_schema!({
-                "allOf": [schema.json_schema.clone(), other.json_schema.clone()]
-            })
-        };
+        let merged = both(schema.json_schema.as_value(), other.json_schema.as_value());
+        if let Ok(merged) = schemars::Schema::try_from(merged) {
+            schema.json_schema = merged;
+        }
+    }
+}
+
+/// The schema of a parameter two extractors read, which must pass both.
+///
+/// A parameter is text, which any string reads as is: a plain string adds
+/// nothing to the other schema, as an integer's `3` reads both as `"3"` and
+/// `3`.
+pub(crate) fn both(schema: &serde_json::Value, other: &serde_json::Value) -> serde_json::Value {
+    let text = serde_json::json!({"type": "string"});
+    if schema == other || *other == text {
+        schema.clone()
+    } else if *schema == text {
+        other.clone()
+    } else {
+        serde_json::json!({"allOf": [schema, other]})
     }
 }
 
@@ -1010,6 +1017,8 @@ mod tests {
 
         async fn twice(_: Query<Page>, _: Query<Page>) {}
         async fn conflicting(_: Query<PageText>, _: Query<Page>) {}
+        async fn scalars(_: Path<u64>, _: Path<String>) {}
+        async fn exclusive(_: Path<u64>, _: Path<bool>) {}
 
         let app: axum::Router = Router::new()
             .route("/status/{{name}}", status)
@@ -1017,6 +1026,8 @@ mod tests {
             .route("/both/{a}/{b}", both)
             .route("/twice", twice)
             .route("/conflicting", conflicting)
+            .route("/scalars/{id}", scalars)
+            .route("/exclusive/{id}", exclusive)
             .route("/caf{{é}}", status)
             .openapi(OpenApi::new("paths", "1.0.0"))
             .into();
@@ -1059,6 +1070,15 @@ mod tests {
             parameters("/conflicting"),
             [("page".to_owned(), "integer".into())]
         );
+        // So it is for two scalar `Path`s of the same capture.
+        assert_eq!(
+            parameters("/scalars/{id}"),
+            [("id".to_owned(), "integer".into())]
+        );
+        let exclusive = &document["paths"]["/exclusive/{id}"]["post"]["parameters"][0];
+        let all_of = exclusive["schema"]["allOf"].as_array().unwrap();
+        let types: Vec<&Value> = all_of.iter().map(|schema| &schema["type"]).collect();
+        assert_eq!(types, ["integer", "boolean"], "{exclusive}");
         // A query read twice is one parameter.
         assert_eq!(
             parameters("/twice"),

@@ -86,9 +86,49 @@ fn document_path<T: JsonSchema>(ctx: &mut GenContext, operation: &mut Operation)
     } else {
         serde_json::json!([schema.to_value()])
     };
+    // Another `Path<T>` of the same values: they must pass both.
+    let schemas = match operation.extensions.shift_remove(openapi::PATH_SCHEMAS) {
+        Some(earlier) => merge_path_schemas(&earlier, &schemas),
+        None => schemas,
+    };
     operation
         .extensions
         .insert(openapi::PATH_SCHEMAS.to_owned(), schemas);
+}
+
+/// The path schemas of two `Path<T>`: in order, or `{"each": schema}`.
+fn merge_path_schemas(earlier: &serde_json::Value, later: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+
+    let each = |value: &Value| value.get("each").cloned();
+    match (earlier, later) {
+        (Value::Array(earlier), Value::Array(later)) => {
+            let length = earlier.len().max(later.len());
+            let merged = (0..length).map(|index| match (earlier.get(index), later.get(index)) {
+                (Some(earlier), Some(later)) => openapi::both(earlier, later),
+                (Some(only), None) | (None, Some(only)) => only.clone(),
+                (None, None) => unreachable!("within both lengths"),
+            });
+            Value::Array(merged.collect())
+        }
+        // Positions against one schema for every value: each position must
+        // pass it too.
+        (Value::Array(positions), other) | (other, Value::Array(positions)) => match each(other) {
+            Some(each) => Value::Array(
+                positions
+                    .iter()
+                    .map(|position| openapi::both(position, &each))
+                    .collect(),
+            ),
+            None => Value::Array(positions.clone()),
+        },
+        (earlier, later) => match (each(earlier), each(later)) {
+            (Some(earlier), Some(later)) => {
+                serde_json::json!({"each": openapi::both(&earlier, &later)})
+            }
+            _ => later.clone(),
+        },
+    }
 }
 
 /// The query string, such as `?page=2`.
