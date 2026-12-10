@@ -109,7 +109,8 @@ const UI: bool = cfg!(any(
 
 impl OpenApi {
     /// Where the page to browse the document is served unless set with
-    /// [`docs_path`](Self::docs_path).
+    /// [`docs_path`](Self::docs_path), or turned off with
+    /// [`without_docs`](Self::without_docs).
     pub const DEFAULT_DOCS_PATH: &str = "/docs";
     /// Where the document is served unless set with [`path`](Self::path).
     pub const DEFAULT_PATH: &str = "/openapi.json";
@@ -140,10 +141,16 @@ impl OpenApi {
     }
 
     /// Sets where the page to browse the document is served, `/docs` unless
-    /// set, or `None` for no page. There is a page only with a UI feature:
-    /// `scalar`, `swagger` or `redoc`.
-    pub fn docs_path(mut self, path: Option<impl Into<Cow<'static, str>>>) -> Self {
-        self.docs_path = path.map(Into::into);
+    /// set. There is a page only with a UI feature: `scalar`, `swagger` or
+    /// `redoc`.
+    pub fn docs_path(mut self, path: impl Into<Cow<'static, str>>) -> Self {
+        self.docs_path = Some(path.into());
+        self
+    }
+
+    /// Serves no page to browse the document, even with a UI feature.
+    pub fn without_docs(mut self) -> Self {
+        self.docs_path = None;
         self
     }
 
@@ -214,7 +221,8 @@ impl OpenApi {
                 .map(|documented| {
                     let mut operation = (documented.generate)(ctx);
                     let path = template(&documented.path);
-                    add_path_parameters(&path, &mut operation);
+                    add_path_parameters(&documented.path, &mut operation);
+                    dedupe_parameters(&mut operation);
                     // Ids are unique in a document: a taken one gets the
                     // first free number, such as `post_text_to_speech_2`.
                     let id = operation_id(documented.method, &path);
@@ -239,6 +247,12 @@ impl OpenApi {
         }
         let mut document = spec::OpenApi {
             info: self.info.clone(),
+            // The application's root, relative to the document, so that the
+            // paths resolve under a prefix it is served at, such as `/api`.
+            servers: vec![spec::Server {
+                url: relative(&self.path, "/").trim_end_matches('/').to_owned(),
+                ..spec::Server::default()
+            }],
             ..spec::OpenApi::default()
         };
         let _ = docs.finish_api(&mut document);
@@ -478,12 +492,15 @@ pub(crate) fn limit_errors(ctx: &mut GenContext, operation: &mut Operation) {
 }
 
 /// Adds the errors of every route within the application's limits: an
-/// overload, or a model still loading, and a timeout.
+/// internal error, such as a reply that does not serialize or a temporary
+/// file that cannot be made, an overload, or a model still loading, and a
+/// timeout.
 pub(crate) fn busy_errors(ctx: &mut GenContext, operation: &mut Operation) {
     add_errors(
         ctx,
         operation,
         &[
+            (500, "An internal error."),
             (
                 503,
                 "The service is unavailable, such as while a model loads, or overloaded.",
@@ -493,10 +510,79 @@ pub(crate) fn busy_errors(ctx: &mut GenContext, operation: &mut Operation) {
     );
 }
 
+/// A piece of a route's path, as axum's router reads it.
+enum Piece<'a> {
+    /// Text matched as is, `{{` and `}}` being single braces.
+    Literal(&'a str),
+    /// A capture, `{name}`, or a wildcard, `{*name}`: its name.
+    Capture(&'a str),
+}
+
+/// The pieces of a route's path.
+fn pieces(path: &str) -> Vec<Piece<'_>> {
+    let mut pieces = Vec::new();
+    let mut rest = path;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("{{") {
+            pieces.push(Piece::Literal("{"));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("}}") {
+            pieces.push(Piece::Literal("}"));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix('{')
+            && let Some((name, after)) = after.split_once('}')
+        {
+            pieces.push(Piece::Capture(name.trim_start_matches('*')));
+            rest = after;
+        } else {
+            let end = rest[1..].find(['{', '}']).map_or(rest.len(), |end| end + 1);
+            pieces.push(Piece::Literal(&rest[..end]));
+            rest = &rest[end..];
+        }
+    }
+    pieces
+}
+
+/// The names of a route's captures, in order.
+fn captures(path: &str) -> Vec<&str> {
+    pieces(path)
+        .into_iter()
+        .filter_map(|piece| match piece {
+            Piece::Capture(name) => Some(name),
+            Piece::Literal(_) => None,
+        })
+        .collect()
+}
+
 /// A route's path as an OpenAPI path template: a wildcard `{*rest}` is
-/// `{rest}`.
+/// `{rest}`, and a literal brace, `{{` or `}}`, is percent-encoded, as a
+/// brace in a template is a parameter's.
 fn template(path: &str) -> String {
-    path.replace("{*", "{")
+    pieces(path)
+        .into_iter()
+        .map(|piece| match piece {
+            Piece::Capture(name) => format!("{{{name}}}"),
+            Piece::Literal(text) => text.replace('{', "%7B").replace('}', "%7D"),
+        })
+        .collect()
+}
+
+/// Keeps the first of the parameters with the same location and name, such
+/// as from a handler reading `Query<T>` twice.
+fn dedupe_parameters(operation: &mut Operation) {
+    let mut seen = HashSet::new();
+    operation.parameters.retain(|parameter| match parameter {
+        ReferenceOr::Item(parameter) => {
+            let location = match parameter {
+                Parameter::Query { .. } => "query",
+                Parameter::Header { .. } => "header",
+                Parameter::Path { .. } => "path",
+                Parameter::Cookie { .. } => "cookie",
+            };
+            seen.insert((location, parameter.parameter_data_ref().name.clone()))
+        }
+        ReferenceOr::Reference { .. } => true,
+    });
 }
 
 /// The extension where a `Path<T>` whose values have no names, a scalar, a
@@ -504,7 +590,8 @@ fn template(path: &str) -> String {
 /// in order, or `{"each": schema}` for one schema for every value.
 pub(crate) const PATH_SCHEMAS: &str = "x-twite-path-schemas";
 
-/// Makes every `{name}` in `path` a required path parameter, adding the ones
+/// Makes every capture of `path`, a route's, a required path parameter, and
+/// removes the path parameters it does not capture; adding the ones
 /// the operation does not document: of the schemas a scalar or tuple
 /// `Path<T>` left in [`PATH_SCHEMAS`], in order, or else strings. OpenAPI
 /// requires every path parameter, and requires it.
@@ -514,11 +601,19 @@ fn add_path_parameters(path: &str, operation: &mut Operation) {
         Some(serde_json::Value::Object(mut each)) => (Vec::new().into_iter(), each.remove("each")),
         _ => (Vec::new().into_iter(), None),
     };
-    let names = path
-        .split('{')
-        .skip(1)
-        .filter_map(|rest| rest.split_once('}').map(|(name, _)| name));
+    let names = captures(path);
+    // A `Path<T>` struct's fields the path does not capture, such as an
+    // optional one, are not parameters: OpenAPI requires a placeholder.
+    operation.parameters.retain(|parameter| match parameter {
+        ReferenceOr::Item(Parameter::Path { parameter_data, .. }) => {
+            names.contains(&parameter_data.name.as_str())
+        }
+        _ => true,
+    });
     for name in names {
+        // Every capture has its place in a tuple's schemas, documented by
+        // another extractor or not.
+        let positional = schemas.next();
         let mut documented = false;
         for parameter in &mut operation.parameters {
             if let ReferenceOr::Item(Parameter::Path { parameter_data, .. }) = parameter
@@ -533,8 +628,7 @@ fn add_path_parameters(path: &str, operation: &mut Operation) {
         if documented {
             continue;
         }
-        let schema = schemas
-            .next()
+        let schema = positional
             .or_else(|| each.clone())
             .and_then(|schema| schemars::Schema::try_from(schema).ok())
             .unwrap_or_else(|| schemars::json_schema!({"type": "string"}));
@@ -612,11 +706,29 @@ fn relative(from: &str, to: &str) -> String {
         .count();
     let mut parts: Vec<&str> = vec![".."; directories.len() - common];
     parts.extend(&to[common..]);
-    match parts.join("/") {
+    let relative = match parts.join("/") {
         // The page's own directory, such as `/` from `/docs`.
         relative if relative.is_empty() => "./".to_owned(),
+        // A first segment with a colon would read as a scheme, as `api:` in
+        // `api:v1`.
+        relative
+            if relative
+                .split('/')
+                .next()
+                .is_some_and(|first| first.contains(':')) =>
+        {
+            format!("./{relative}")
+        }
         relative => relative,
-    }
+    };
+    // The pages put the URL in a JavaScript string, in HTML: characters
+    // that would end either are percent-encoded, as a URL may have them.
+    relative
+        .replace('\'', "%27")
+        .replace('"', "%22")
+        .replace('\\', "%5C")
+        .replace('<', "%3C")
+        .replace('>', "%3E")
 }
 
 /// Adds error responses with these statuses and descriptions, merged with
@@ -801,6 +913,92 @@ mod tests {
         reply.body
     }
 
+    #[tokio::test]
+    async fn the_server_is_the_applications_root_relative_to_the_document() {
+        let served = |path: &'static str| async move {
+            let app: axum::Router = Router::new()
+                .openapi(OpenApi::new("root", "1.0.0").path(path))
+                .into();
+            testing::get(&app, path).await.body["servers"][0]["url"].clone()
+        };
+        assert_eq!(served("/openapi.json").await, ".");
+        assert_eq!(served("/v1/openapi.json").await, "..");
+    }
+
+    #[tokio::test]
+    async fn path_parameters_follow_the_routes_captures() {
+        #[derive(Deserialize, JsonSchema)]
+        struct Item {
+            id: u32,
+            #[expect(dead_code, reason = "only its documentation is tested")]
+            extra: Option<String>,
+        }
+
+        #[derive(Deserialize, JsonSchema)]
+        struct First {
+            a: u32,
+        }
+
+        #[derive(Deserialize, JsonSchema)]
+        struct Page {
+            #[expect(dead_code, reason = "only its documentation is tested")]
+            page: u32,
+        }
+
+        async fn status() {}
+        async fn item(Path(item): Path<Item>) -> Json<u32> {
+            Json(item.id)
+        }
+        async fn both(Path(first): Path<First>, Path((_, flag)): Path<(u32, bool)>) -> Json<bool> {
+            Json(first.a > 0 && flag)
+        }
+        async fn twice(_: Query<Page>, _: Query<Page>) {}
+
+        let app: axum::Router = Router::new()
+            .route("/status/{{name}}", status)
+            .route("/items/{id}", item)
+            .route("/both/{a}/{b}", both)
+            .route("/twice", twice)
+            .openapi(OpenApi::new("paths", "1.0.0"))
+            .into();
+        let document = testing::get(&app, "/openapi.json").await.body;
+        let parameters = |path: &str| -> Vec<(String, Value)> {
+            document["paths"][path]["post"]["parameters"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .map(|parameter| {
+                    let name = parameter["name"].as_str().unwrap().to_owned();
+                    (name, parameter["schema"]["type"].clone())
+                })
+                .collect()
+        };
+
+        // Literal braces are no parameter, and are encoded in the template.
+        assert!(
+            document["paths"]["/status/%7Bname%7D"].is_object(),
+            "{document}"
+        );
+        assert_eq!(parameters("/status/%7Bname%7D"), []);
+        // A field the path does not capture is no path parameter.
+        assert_eq!(
+            parameters("/items/{id}"),
+            [("id".to_owned(), "integer".into())]
+        );
+        // The tuple's second value is `b`'s, though the struct documents `a`.
+        let both = parameters("/both/{a}/{b}");
+        assert!(
+            both.contains(&("b".to_owned(), "boolean".into())),
+            "{both:?}"
+        );
+        // A query read twice is one parameter.
+        assert_eq!(
+            parameters("/twice"),
+            [("page".to_owned(), "integer".into())]
+        );
+    }
+
     /// Every `$ref` in the document, which must name one of its schemas.
     fn references(value: &Value, found: &mut Vec<String>) {
         match value {
@@ -912,6 +1110,12 @@ mod tests {
         );
     }
 
+    /// Whether a task's result route documents an internal error.
+    fn task_result_has_internal_error(document: &Value) -> bool {
+        document["paths"]["/summarize/tasks/{task_id}/result"]["get"]["responses"]["500"]
+            .is_object()
+    }
+
     #[tokio::test]
     async fn task_endpoints_document_their_task_routes() {
         let document = document().await;
@@ -933,7 +1137,26 @@ mod tests {
         let reused = description("422");
         assert!(reused.starts_with("With `Prefer: wait=`"), "{reused}");
         assert!(reused.ends_with("Or: The `Idempotency-Key` was used for another request."));
-        assert!(submit["responses"]["409"].is_null());
+        // Only a canceled task is a conflict: a reused key is a `422`.
+        let conflict = description("409");
+        assert!(conflict.contains("canceled task"), "{conflict}");
+        assert!(!conflict.contains("used for another"), "{conflict}");
+        let headers: Vec<&str> = submit["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|parameter| parameter["in"] == "header")
+            .map(|parameter| parameter["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(headers, ["Prefer", "Idempotency-Key"]);
+        assert!(
+            task_result_has_internal_error(&document),
+            "a result too large to keep"
+        );
+        assert!(
+            document["paths"]["/embed"]["post"]["responses"]["500"].is_object(),
+            "a reply that does not serialize"
+        );
         assert!(
             submit["responses"]["413"].is_object(),
             "the body is read at once"
@@ -1201,6 +1424,12 @@ mod tests {
         assert_eq!(relative("/v1/docs", "/openapi.json"), "../openapi.json");
         assert_eq!(relative("/docs/", "/openapi.json"), "../openapi.json");
         assert_eq!(relative("/docs", "/"), "./");
+        assert_eq!(relative("/docs", "/api:v1"), "./api:v1");
+        assert_eq!(relative("/docs", "/v1/api:x"), "v1/api:x");
+        assert_eq!(
+            relative("/docs", "/team's/<openapi>.json"),
+            "team%27s/%3Copenapi%3E.json"
+        );
     }
 
     #[test]

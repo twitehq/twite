@@ -2,7 +2,10 @@
 //! document.
 
 use aide::generate::GenContext;
-use aide::openapi::{Operation, Parameter, ReferenceOr, Response, StatusCode};
+use aide::openapi::{
+    Operation, Parameter, ParameterData, ParameterSchemaOrContent, ReferenceOr, Response,
+    SchemaObject, StatusCode,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -128,6 +131,11 @@ fn submitted(ctx: &mut GenContext, operation: &mut Operation) {
                 "With `Prefer: wait=`, a task the server stopped before it finished.",
             ),
             (504, "With `Prefer: wait=`, a task that ran out of time."),
+            (
+                409,
+                "With `Prefer: wait=` and the `Idempotency-Key` of a canceled task, that it \
+                 was canceled.",
+            ),
         ],
     );
     // Merged with the handler's own `202`, a result with `Prefer: wait=`.
@@ -136,6 +144,20 @@ fn submitted(ctx: &mut GenContext, operation: &mut Operation) {
         "The task was accepted: follow it at the `Location` header.",
     );
     openapi::merge_response(operation, Some(StatusCode::Code(202)), accepted);
+    operation.parameters.extend([
+        header(
+            "Prefer",
+            "`wait=<seconds>` to wait that long for the task to finish, and answer its result \
+             if it does.",
+            "wait=10",
+        ),
+        header(
+            "Idempotency-Key",
+            "A key that makes a repeated request answer the task of the first, while it is \
+             kept: 1 to 255 visible ASCII characters.",
+            "4c1a8e30-requests-1",
+        ),
+    ]);
     openapi::add_errors(
         ctx,
         operation,
@@ -144,6 +166,28 @@ fn submitted(ctx: &mut GenContext, operation: &mut Operation) {
             (422, "The `Idempotency-Key` was used for another request."),
         ],
     );
+}
+
+/// An optional header parameter, a string.
+fn header(name: &str, description: &str, example: &str) -> ReferenceOr<Parameter> {
+    ReferenceOr::Item(Parameter::Header {
+        parameter_data: ParameterData {
+            name: name.to_owned(),
+            description: Some(description.to_owned()),
+            required: false,
+            deprecated: None,
+            format: ParameterSchemaOrContent::Schema(SchemaObject {
+                json_schema: schemars::json_schema!({"type": "string"}),
+                example: None,
+                external_docs: None,
+            }),
+            example: Some(example.into()),
+            examples: std::iter::empty().collect(),
+            explode: None,
+            extensions: std::iter::empty().collect(),
+        },
+        style: aide::openapi::HeaderStyle::Simple,
+    })
 }
 
 /// A task route's operation: the endpoint's path parameters and the task id,

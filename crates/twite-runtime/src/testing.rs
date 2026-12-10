@@ -271,7 +271,7 @@ pub(crate) fn multipart(path: &str, parts: &[Part]) -> Request {
 /// `#[derive(Config)]` with `#[config(model)]` writes.
 macro_rules! model_settings {
     ($name:ident = $model:literal) => {
-        #[derive(Clone, serde::Deserialize)]
+        #[derive(Clone, PartialEq, serde::Deserialize)]
         struct $name {}
 
         impl $crate::config::Config for $name {

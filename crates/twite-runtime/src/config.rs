@@ -371,4 +371,18 @@ mod tests {
         let unknown = error("[server]\ntimeuot = \"1s\"");
         assert!(unknown.contains("timeuot"), "{unknown}");
     }
+
+    #[test]
+    #[cfg(feature = "macros")]
+    fn the_derive_names_generic_settings_sections() {
+        #[derive(Debug, PartialEq, serde::Deserialize, super::Config)]
+        #[config(crate = "crate")]
+        struct CacheConfig<T> {
+            value: T,
+        }
+
+        let config = LoadedConfig::from_toml("[cache]\nvalue = 3").unwrap();
+        let cache: CacheConfig<u32> = config.get().unwrap();
+        assert_eq!(cache, CacheConfig { value: 3 });
+    }
 }

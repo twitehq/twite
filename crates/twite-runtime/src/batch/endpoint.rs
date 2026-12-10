@@ -1,12 +1,13 @@
 //! [`batch`] and [`batch_blocking`]: batch functions as endpoints.
 
 use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use axum::extract::{FromRef, MatchedPath, Request};
 use axum::response::Response;
@@ -109,8 +110,10 @@ pub struct Batched<F, T> {
     /// Whether the code set a schedule other than [`Adaptive`] or [`Fixed`],
     /// which the configuration then leaves alone.
     custom_schedule: bool,
-    /// The batcher, a `Batcher<F::Input, F::Output>`, once started.
-    batcher: Arc<OnceLock<Box<dyn Any + Send + Sync>>>,
+    /// The batchers, each a `Batcher<F::Input, F::Output>`, once started: one
+    /// per application, by its registry, as clones of the endpoint can
+    /// serve in several, with their own state and models.
+    batcher: Arc<Mutex<HashMap<usize, Box<dyn Any + Send + Sync>>>>,
     marker: PhantomData<fn() -> T>,
 }
 
@@ -173,8 +176,9 @@ impl<F, T> Batched<F, T> {
         }
     }
 
-    /// The handler's batcher, started with `state` on first use, named after
-    /// the route of that first request, and configured for that route.
+    /// The handler's batcher in the application of `registry`, started with
+    /// `state` on its first use there, named after the route of that first
+    /// request, and configured for that route.
     fn batcher<S>(
         &self,
         state: &S,
@@ -186,8 +190,14 @@ impl<F, T> Batched<F, T> {
         F: BatchFn<T, S>,
         S: Clone + Send + Sync + 'static,
     {
-        self.batcher
-            .get_or_init(|| {
+        let application = registry.map_or(0, Registry::id);
+        let mut batchers = self
+            .batcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        batchers
+            .entry(application)
+            .or_insert_with(|| {
                 let layer = self.configure(self.layer.cast().name(route), route, config);
                 let registry = registry.cloned().unwrap_or_default();
                 let batcher = self
@@ -251,7 +261,10 @@ impl<F, T> fmt::Debug for Batched<F, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Batched")
             .field("layer", &self.layer)
-            .field("started", &self.batcher.get().is_some())
+            .field(
+                "started",
+                &self.batcher.lock().map_or(0, |batchers| batchers.len()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -739,6 +752,62 @@ mod tests {
                 (StatusCode::OK, Value::from(15))
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clones_of_one_endpoint_use_their_own_applications_models() {
+        use serde::Deserialize;
+        use twite_config::{Config, LoadedConfig};
+
+        use crate::extract::Model;
+        use crate::model::{Load, ModelConfig};
+
+        struct Factor(u32);
+
+        #[derive(Clone, Default, Deserialize)]
+        struct FactorConfig {
+            factor: u32,
+        }
+
+        impl Config for FactorConfig {
+            const SECTION: &str = "models.factor";
+        }
+
+        impl ModelConfig for FactorConfig {
+            const NAME: &str = "factor";
+        }
+
+        impl Load for Factor {
+            type Config = FactorConfig;
+
+            async fn load(config: FactorConfig) -> Result<Self, Error> {
+                tokio::task::yield_now().await;
+                Ok(Self(config.factor))
+            }
+        }
+
+        async fn scale(factor: Model<Factor>, Batch(inputs): Batch<Json<u32>>) -> Batch<Json<u32>> {
+            inputs
+                .into_iter()
+                .map(|Json(n)| Json(n * factor.0))
+                .collect()
+        }
+
+        let endpoint = batch(scale).schedule(Fixed::new(MS * 10));
+        let app = |factor: u32| -> axum::Router {
+            let config = LoadedConfig::from_toml(&format!("[models.factor]\nfactor = {factor}"));
+            Router::new()
+                .route("/scale", endpoint.clone())
+                .model::<Factor>()
+                .config(&config.unwrap())
+                .unwrap()
+                .into()
+        };
+        let (three, seven) = (app(3), app(7));
+        tokio::time::sleep(MS).await;
+
+        assert_eq!(testing::post(&three, "/scale", "2").await.body, 6);
+        assert_eq!(testing::post(&seven, "/scale", "2").await.body, 14);
     }
 
     #[tokio::test(start_paused = true)]

@@ -16,6 +16,7 @@ use twite_core::{Error, Result};
 use super::{Field, FromField};
 use crate::extract::FromRequest;
 use crate::extract::media::{check_content_type, content_type};
+use crate::openapi;
 use crate::sealed::{Sealed, Spec};
 
 /// An uploaded file, read into memory, with its name and content type.
@@ -138,8 +139,9 @@ impl<S: Send + Sync> FromRequest<S> for File {
     }
 
     fn describe(spec: &mut Spec<'_>) {
-        spec.document(|_, operation| {
+        spec.document(|ctx, operation| {
             binary_body(operation);
+            openapi::add_errors(ctx, operation, &[(400, "The body could not be read.")]);
         });
     }
 }
@@ -266,8 +268,9 @@ impl Sealed for TempFile {}
 /// A whole body of any content type, streamed to a temporary file.
 impl<S: Send + Sync> FromRequest<S> for TempFile {
     fn describe(spec: &mut Spec<'_>) {
-        spec.document(|_, operation| {
+        spec.document(|ctx, operation| {
             binary_body(operation);
+            openapi::add_errors(ctx, operation, &[(400, "The body could not be read.")]);
         });
     }
 

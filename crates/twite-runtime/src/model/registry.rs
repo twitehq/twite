@@ -41,9 +41,15 @@ impl Registration {
     ///
     /// # Panics
     ///
-    /// If the section of its settings is not `[models.<NAME>]`.
+    /// If its name is empty or has a `.`, or the section of its settings is
+    /// not `[models.<NAME>]`.
     pub(crate) fn of<M: Load>() -> Self {
         let section = <M::Config as Config>::SECTION;
+        assert!(
+            !name::<M>().is_empty() && !name::<M>().contains('.'),
+            "the model name `{}` is not a key of `[models]`: it must be one, without `.`",
+            name::<M>()
+        );
         assert!(
             section.strip_prefix("models.") == Some(name::<M>()),
             "the settings of the model `{}` are the section `{section}`, not `models.{}`: derive \
@@ -164,6 +170,11 @@ impl Registry {
     /// The registry, draining instances within `drain`.
     pub(crate) fn drain_within(self, drain: Duration) -> Self {
         Self { drain, ..self }
+    }
+
+    /// Which application's registry this is: the same for its clones only.
+    pub(crate) fn id(&self) -> usize {
+        Arc::as_ptr(&self.handles).cast::<()>() as usize
     }
 
     /// How long a replacement waits for the requests on an instance.
@@ -319,5 +330,33 @@ mod tests {
         }
 
         let _ = axum::Router::from(Router::new().model::<Weighted>());
+    }
+
+    #[test]
+    #[should_panic(expected = "the model name `foo.bar` is not a key of `[models]`")]
+    fn a_model_name_is_one_key() {
+        #[derive(Clone, Deserialize)]
+        struct DottedConfig {}
+
+        impl Config for DottedConfig {
+            const SECTION: &str = "models.foo.bar";
+        }
+
+        impl ModelConfig for DottedConfig {
+            const NAME: &str = "foo.bar";
+        }
+
+        struct Dotted;
+
+        impl Load for Dotted {
+            type Config = DottedConfig;
+
+            async fn load(_: DottedConfig) -> Result<Self> {
+                tokio::task::yield_now().await;
+                Ok(Self)
+            }
+        }
+
+        let _ = Router::<()>::new().model::<Dotted>();
     }
 }

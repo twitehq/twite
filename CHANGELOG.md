@@ -76,12 +76,17 @@ and this project adheres to
     endpoints' extractors and replies, whose JSON types derive
     `schemars::JsonSchema`. `Router::openapi(OpenApi::new(..))`, an
     application setting, serves it at `/openapi.json` and, with a UI feature,
-    a page to browse it at `/docs`: `scalar`, `swagger` or `redoc`, each
+    a page to browse it at `/docs` (`docs_path(..)`, or `without_docs()`):
+    `scalar`, `swagger` or `redoc`, each
     built into the binary, none by default, and only one at a time, which
     the application picks (builds with every feature, such as docs.rs's,
     set `--cfg twite_any_ui`).
     Batch endpoints document one item, task endpoints their `202 Accepted`
-    answer and task routes, and every endpoint the errors of its limits;
+    answer, task routes and the `Prefer` and `Idempotency-Key` headers, and
+    every endpoint the errors of its limits and an internal error. Path
+    parameters follow the route: wildcards, escaped braces, and only the
+    captured fields. Its server is the application's root, relative to the
+    document, so paths resolve under a prefix it is served at;
     `summary`, `description` and `tag` set an endpoint's text. Multipart
     forms get their schema from `#[derive(FromMultipart)]`;
   - `middleware`: `handle_error` for middleware errors (timeouts, load
@@ -141,7 +146,9 @@ and this project adheres to
     where memory does not hold two instances, drain the current one within
     the request timeout (`model_still_in_use` if it does not drain, and it
     serves on), free it, then load the next, answering `503` meanwhile; a
-    failed load brings the previous settings back. `reload_if_changed` and
+    failed load brings the previous settings back. A replacement also
+    waits for instances earlier reloads swapped out, which requests may still
+    hold. `reload_if_changed` and
     `replace_if_changed` swap only for changed settings, such as on `SIGHUP`
     (see the `models` example); `settings::<M>()` gives the current ones.
     `Model::generation` numbers the instances, and
@@ -178,7 +185,8 @@ and this project adheres to
   - `health::Probes` and `Router::health`: the liveness and readiness
     probes, `/livez` and `/readyz` (paths configurable). Both watch every
     registered model: readiness waits for it to be ready, liveness fails
-    once it failed to load, so the process is restarted.
+    once it failed to load, so that a supervisor, such as Kubernetes,
+    restarts the process; twite does not exit on its own.
     `readiness(check)` adds a check readiness waits for, failing while it
     is starting or failed; `liveness(check)` one liveness watches, failing
     once it failed;

@@ -97,7 +97,7 @@ impl Models {
     ///
     /// As [`reload_with`](Self::reload_with).
     pub async fn reload<M: Load>(&self) -> Result<Reloaded> {
-        self.handle::<M>()?.swap(None, Swap::Overlap).await
+        self.swap::<M>(None, Swap::Overlap).await
     }
 
     /// Reloads the model `M` with `settings`, such as new weights, without
@@ -112,9 +112,7 @@ impl Models {
     /// first loads, or before the application is built; and a
     /// [`NotFound`](ErrorKind::NotFound) one if `M` is not registered.
     pub async fn reload_with<M: Load>(&self, settings: M::Config) -> Result<Reloaded> {
-        self.handle::<M>()?
-            .swap(Some(settings), Swap::Overlap)
-            .await
+        self.swap::<M>(Some(settings), Swap::Overlap).await
     }
 
     /// Replaces the model `M` with an instance of its current settings,
@@ -125,8 +123,7 @@ impl Models {
     ///
     /// As [`replace_with`](Self::replace_with).
     pub async fn replace<M: Load>(&self) -> Result<Reloaded> {
-        let handle = self.handle::<M>()?;
-        handle.swap(None, Swap::Replace(self.drain()?)).await
+        self.swap::<M>(None, Swap::Replace(self.drain()?)).await
     }
 
     /// Replaces the model `M` with an instance of `settings`, where memory
@@ -147,15 +144,14 @@ impl Models {
     /// running on the current instance do not finish in time, which then
     /// serves on.
     pub async fn replace_with<M: Load>(&self, settings: M::Config) -> Result<Reloaded> {
-        let handle = self.handle::<M>()?;
-        handle
-            .swap(Some(settings), Swap::Replace(self.drain()?))
+        self.swap::<M>(Some(settings), Swap::Replace(self.drain()?))
             .await
     }
 
-    /// Reloads the model `M` with `settings` if they differ from its
-    /// current ones, as [`reload_with`](Self::reload_with); `None` if they
-    /// do not.
+    /// Reloads the model `M` with `settings` if they differ from the ones of
+    /// the instance that serves, as [`reload_with`](Self::reload_with);
+    /// `None` if they do not. A model with no instance serving, such as one
+    /// that failed to load, loads whatever they are.
     ///
     /// # Errors
     ///
@@ -164,15 +160,16 @@ impl Models {
     where
         M: Load<Config: PartialEq>,
     {
-        if settings == self.settings::<M>()? {
-            return Ok(None);
-        }
-        self.reload_with::<M>(settings).await.map(Some)
+        let handle = self.handle::<M>()?;
+        handle
+            .swap(Some(settings), Swap::Overlap, Some(PartialEq::eq))
+            .await
     }
 
-    /// Replaces the model `M` with `settings` if they differ from its
-    /// current ones, as [`replace_with`](Self::replace_with); `None` if
-    /// they do not.
+    /// Replaces the model `M` with `settings` if they differ from the ones
+    /// of the instance that serves, as [`replace_with`](Self::replace_with);
+    /// `None` if they do not. A model with no instance serving loads whatever
+    /// they are.
     ///
     /// # Errors
     ///
@@ -181,10 +178,9 @@ impl Models {
     where
         M: Load<Config: PartialEq>,
     {
-        if settings == self.settings::<M>()? {
-            return Ok(None);
-        }
-        self.replace_with::<M>(settings).await.map(Some)
+        let handle = self.handle::<M>()?;
+        let how = Swap::Replace(self.drain()?);
+        handle.swap(Some(settings), how, Some(PartialEq::eq)).await
     }
 
     /// The settings of the model `M`'s current instance, or of its first
@@ -196,6 +192,13 @@ impl Models {
     /// built, and [`NotFound`](ErrorKind::NotFound) if `M` is not registered.
     pub fn settings<M: Load>(&self) -> Result<M::Config> {
         Ok(self.handle::<M>()?.settings())
+    }
+
+    /// Swaps the model `M`'s instance, whatever its settings.
+    async fn swap<M: Load>(&self, settings: Option<M::Config>, how: Swap) -> Result<Reloaded> {
+        let handle = self.handle::<M>()?;
+        let swapped = handle.swap(settings, how, None).await?;
+        Ok(swapped.expect("a swap of any settings runs"))
     }
 
     /// How long a replacement drains, once the application is built.
@@ -733,5 +736,83 @@ mod tests {
             .unwrap();
         assert_eq!(replaced.map(|replaced| replaced.generation), Some(3));
         assert_eq!(version_of(&app).await, json!([3, 3, false]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn generations_go_on_after_a_model_fails_and_recovers() {
+        /// Loads first, fails the next two times, then loads again.
+        struct Flaky;
+
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+
+        crate::testing::model_settings!(FlakyConfig = "flaky");
+
+        impl Load for Flaky {
+            type Config = FlakyConfig;
+
+            async fn load(_: FlakyConfig) -> Result<Self> {
+                tokio::task::yield_now().await;
+                match LOADS.fetch_add(1, Ordering::SeqCst) {
+                    1 | 2 => Err(twite_core::Error::internal("the weights are gone")),
+                    _ => Ok(Self),
+                }
+            }
+        }
+
+        let router = Router::new().model::<Flaky>();
+        let models = router.models();
+        let _app = axum::Router::from(router);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // The replacement and its rollback fail: the model is failed.
+        models.replace::<Flaky>().await.unwrap_err();
+        // Unchanged settings still load a failed model, as the next
+        // instance, not the first one again.
+        let recovered = models.reload_if_changed::<Flaky>(FlakyConfig {}).await;
+        assert_eq!(
+            recovered.unwrap().map(|swapped| swapped.generation),
+            Some(2)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_waits_for_instances_still_retiring() {
+        /// Keeps the instance it got, past its request, until released.
+        async fn keep(model: Model<Weights>, State(gates): State<Arc<Gates>>) {
+            tokio::spawn(async move {
+                gates.release.notified().await;
+                drop(model);
+            });
+        }
+
+        let gates = Arc::new(Gates::default());
+        let router = Router::new()
+            .route("/version", version)
+            .route("/keep", keep)
+            .with_state(Arc::clone(&gates))
+            .model::<Weights>()
+            .limits(Limits::new().timeout(Duration::from_secs(5)));
+        let models = router.models();
+        let app = axum::Router::from(router);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        // The first instance, kept across a reload, which retires it.
+        let kept = send(&app, request(Method::POST, "/keep", None)).await;
+        assert_eq!(kept.status, StatusCode::OK);
+        models.reload_with::<Weights>(settings(2)).await.unwrap();
+
+        // The replacement cannot free the first instance: it gives up, and
+        // the second serves on.
+        let error = models
+            .replace_with::<Weights>(settings(3))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), MODEL_STILL_IN_USE);
+        assert_eq!(version_of(&app).await, json!([2, 2, true]));
+
+        gates.release.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let replaced = models.replace_with::<Weights>(settings(3)).await.unwrap();
+        assert_eq!(replaced.generation, 3);
     }
 }

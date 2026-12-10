@@ -8,7 +8,14 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let container = Container::parse(input)?;
     let krate = &container.krate;
     let name = &input.ident;
-    let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
+    // `Config` requires deserializing: said for generic settings, whose
+    // `Deserialize` holds only for some parameters.
+    let mut generics = input.generics.clone();
+    generics
+        .make_where_clause()
+        .predicates
+        .push(parse_quote!(Self: ::serde::de::DeserializeOwned));
+    let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
 
     let default = default_name(&name.to_string());
     let (section, model) = match container.kind {
@@ -169,6 +176,14 @@ mod tests {
         assert!(
             error_of(parse_quote! { #[config(model, section = "x")] struct A; })
                 .contains("only one of")
+        );
+
+        let tokens = expand(&parse_quote! { struct CacheConfig<T> { value: T } })
+            .unwrap()
+            .to_string();
+        assert!(
+            tokens.contains("Self : :: serde :: de :: DeserializeOwned"),
+            "{tokens}"
         );
 
         let tokens = expand(&parse_quote! { #[config(model)] struct EmbedderConfig {} })

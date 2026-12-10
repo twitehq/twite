@@ -514,19 +514,6 @@ impl Router {
                 "invalid configuration: [routes] names paths that have no endpoint: {unknown:?}"
             );
         }
-        let tasks = app.tasks.unwrap_or_default();
-        let (registry, checks) =
-            model::start_all(&app.registrations, &app.source.unwrap_or_default());
-        if let Some(health) = &app.health {
-            // Set only here, once: the router is built once.
-            let _ = health.set(checks);
-        }
-
-        if let Some((openapi, document)) = &app.openapi {
-            // Set only here, once: the router is built once.
-            let _ = document.set(openapi.finish(operations));
-        }
-
         // Endpoints enforce their own limits, with these where they set none;
         // the application enforces these on its other routes, and its
         // concurrency limit on all but the health probes and metrics.
@@ -544,11 +531,25 @@ impl Router {
                 .max_body_size
                 .unwrap_or(ServerConfig::DEFAULT_MAX_BODY_SIZE),
         };
-        let registry = registry.drain_within(defaults.timeout);
-        app.models.set(registry.clone());
         let concurrency = limits
             .max_concurrency
             .map(|max| Arc::new(Semaphore::new(max.get())));
+
+        // Last, as nothing after can fail: the models start, and the
+        // document and the probes' checks are set.
+        let tasks = app.tasks.unwrap_or_default();
+        let (registry, checks) =
+            model::start_all(&app.registrations, &app.source.unwrap_or_default());
+        let registry = registry.drain_within(defaults.timeout);
+        app.models.set(registry.clone());
+        if let Some(health) = &app.health {
+            // Set only here, once: the router is built once.
+            let _ = health.set(checks);
+        }
+        if let Some((openapi, document)) = &app.openapi {
+            // Set only here, once: the router is built once.
+            let _ = document.set(openapi.finish(operations));
+        }
         let limits = Arc::new(ServerLimits {
             endpoints,
             unlimited,

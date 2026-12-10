@@ -2,7 +2,7 @@
 //! reloads swap.
 
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt as _;
@@ -22,12 +22,22 @@ pub(crate) struct ModelHandle<M: Load> {
 
 /// What a model's handle holds.
 struct Slot<M: Load> {
-    state: RwLock<State<M>>,
-    /// The settings of the instance that serves, or of the first load while
-    /// none does: what a reload without new ones repeats.
-    settings: std::sync::Mutex<M::Config>,
-    /// Held while the model loads again: one reload at a time.
+    inner: RwLock<Inner<M>>,
+    /// Held while the model loads again: one swap at a time.
     reloading: tokio::sync::Mutex<()>,
+    /// Instances reloads swapped out, which requests may still hold: what a
+    /// replacement waits for too.
+    retiring: Mutex<Vec<Weak<M>>>,
+}
+
+/// What changes together: the state, its settings, and its generation.
+struct Inner<M: Load> {
+    state: State<M>,
+    /// The settings of the instance that serves, or of the latest load while
+    /// none does: what a reload without new ones repeats.
+    settings: M::Config,
+    /// The latest generation published, 0 before the first.
+    generation: u64,
 }
 
 /// How a model's loading went.
@@ -40,7 +50,7 @@ enum State<M> {
 /// A loaded instance of a model, and which one it is.
 pub(crate) struct Loaded<M> {
     pub(crate) model: Arc<M>,
-    /// 1 for the first instance, and one more for each reload.
+    /// 1 for the first instance, and one more for each one after.
     pub(crate) generation: u64,
 }
 
@@ -53,6 +63,19 @@ impl<M> Clone for Loaded<M> {
     }
 }
 
+/// How a swap replaces the instance.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Swap {
+    /// Load the next instance while the current one serves.
+    Overlap,
+    /// Drain the current instance, and the ones still retiring, within the
+    /// given time, free them, then load the next one.
+    Replace(Duration),
+}
+
+/// Whether two settings are the same, for a swap only of changed ones.
+pub(crate) type Same<C> = fn(&C, &C) -> bool;
+
 impl<M: Load> ModelHandle<M> {
     /// Starts loading and warming up the model, on a task of its own, and
     /// returns its handle, loading until then. A loader that fails, or
@@ -60,17 +83,25 @@ impl<M: Load> ModelHandle<M> {
     pub(super) fn start(config: M::Config) -> Self {
         let handle = Self {
             slot: Arc::new(Slot {
-                state: RwLock::new(State::Loading),
-                settings: std::sync::Mutex::new(config.clone()),
+                inner: RwLock::new(Inner {
+                    state: State::Loading,
+                    settings: config.clone(),
+                    generation: 0,
+                }),
                 reloading: tokio::sync::Mutex::new(()),
+                retiring: Mutex::default(),
             }),
         };
         let slot = Arc::clone(&handle.slot);
+        // Made before the task, so that one dropped before it first runs
+        // drops it too.
+        let unfinished = Unfinished(Arc::clone(&slot));
         tokio::spawn(async move {
+            let _unfinished = unfinished;
             let settings = config.clone();
             match load::<M>(None, config).await {
                 Ok(model) => {
-                    slot.install(model, 1, settings);
+                    slot.install(model, settings);
                     tracing::info!(model = name::<M>(), "model loaded");
                 }
                 Err(error) => {
@@ -79,7 +110,7 @@ impl<M: Load> ModelHandle<M> {
                         error = &error as &dyn std::error::Error,
                         "model failed to load"
                     );
-                    *slot.write() = State::Failed;
+                    slot.write().state = State::Failed;
                 }
             }
         });
@@ -88,7 +119,7 @@ impl<M: Load> ModelHandle<M> {
 
     /// The loaded instance, or the error for requests while there is none.
     pub(crate) fn loaded(&self) -> Result<Loaded<M>> {
-        match &*self.slot.read() {
+        match &self.slot.read().state {
             State::Loaded(loaded) => Ok(loaded.clone()),
             State::Loading => Err(loading::<M>()),
             State::Failed => Err(Error::new(
@@ -100,12 +131,19 @@ impl<M: Load> ModelHandle<M> {
     }
 
     /// Loads the model again with `config`, or with its current settings,
-    /// and swaps it in, `how` says: see [`Models`](super::Models).
-    pub(crate) async fn swap(&self, config: Option<M::Config>, how: Swap) -> Result<Reloaded> {
+    /// and swaps it in, as `how` says: see [`Models`](super::Models). With
+    /// `same`, not if a loaded instance serves with the same settings:
+    /// `None`.
+    pub(crate) async fn swap(
+        &self,
+        config: Option<M::Config>,
+        how: Swap,
+        same: Option<Same<M::Config>>,
+    ) -> Result<Option<Reloaded>> {
         let slot = Arc::clone(&self.slot);
         // On a task of its own, so that a caller going away, such as a
         // request, does not stop it halfway.
-        tokio::spawn(async move { slot.swap(config, how).await })
+        tokio::spawn(async move { slot.swap(config, how, same).await })
             .await
             .unwrap_or_else(|error| Err(Error::internal(error)))
     }
@@ -113,54 +151,45 @@ impl<M: Load> ModelHandle<M> {
     /// The settings of the instance that serves: see
     /// [`Models::settings`](super::Models::settings).
     pub(crate) fn settings(&self) -> M::Config {
-        self.slot.settings().clone()
+        self.slot.read().settings.clone()
     }
-}
-
-/// How a reload swaps instances.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Swap {
-    /// Load the next instance while the current one serves.
-    Overlap,
-    /// Drain the current instance, within the given time, free it, then load
-    /// the next one.
-    Replace(Duration),
 }
 
 impl<M: Load> Slot<M> {
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, State<M>> {
-        self.state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner<M>> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, State<M>> {
-        self.state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Inner<M>> {
+        self.inner.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn settings(&self) -> std::sync::MutexGuard<'_, M::Config> {
-        self.settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Serves `model`, loaded with `settings`, as instance `generation`.
-    fn install(&self, model: M, generation: u64, settings: M::Config) {
-        *self.write() = State::Loaded(Loaded {
+    /// Serves `model`, loaded with `settings`, as the next generation, which
+    /// it gives.
+    fn install(&self, model: M, settings: M::Config) -> u64 {
+        let mut inner = self.write();
+        inner.generation += 1;
+        let generation = inner.generation;
+        inner.state = State::Loaded(Loaded {
             model: Arc::new(model),
             generation,
         });
-        *self.settings() = settings;
+        inner.settings = settings;
+        // Under the lock, so the metric follows the instances in order.
         #[expect(
             clippy::cast_precision_loss,
             reason = "generations stay far below 2^52"
         )]
         gauge!(telemetry::MODEL_GENERATION, "model" => name::<M>()).set(generation as f64);
+        generation
     }
 
-    async fn swap(&self, config: Option<M::Config>, how: Swap) -> Result<Reloaded> {
+    async fn swap(
+        self: &Arc<Self>,
+        config: Option<M::Config>,
+        how: Swap,
+        same: Option<Same<M::Config>>,
+    ) -> Result<Option<Reloaded>> {
         let Ok(_reloading) = self.reloading.try_lock() else {
             return Err(Error::conflict(format!(
                 "The model `{}` is already reloading.",
@@ -168,13 +197,21 @@ impl<M: Load> Slot<M> {
             ))
             .with_code(MODEL_RELOADING));
         };
-        let current = match &*self.read() {
-            State::Loading => return Err(loading::<M>()),
-            State::Loaded(loaded) => Some(loaded.clone()),
-            // A failed model loads from scratch, and recovers if it can.
-            State::Failed => None,
+        let (current, config) = {
+            let inner = self.read();
+            let current = match &inner.state {
+                State::Loading => return Err(loading::<M>()),
+                State::Loaded(loaded) => Some(loaded.clone()),
+                // A failed model loads from scratch, and recovers if it can.
+                State::Failed => None,
+            };
+            let config = config.unwrap_or_else(|| inner.settings.clone());
+            // Compared under the swap's lock, with what serves now.
+            if current.is_some() && same.is_some_and(|same| same(&inner.settings, &config)) {
+                return Ok(None);
+            }
+            (current, config)
         };
-        let config = config.unwrap_or_else(|| self.settings().clone());
         let started = Instant::now();
         let outcome = match (how, current) {
             (Swap::Replace(drain), Some(current)) => self.replace(current, config, drain).await,
@@ -204,7 +241,7 @@ impl<M: Load> Slot<M> {
                 "model failed to reload"
             ),
         }
-        outcome
+        outcome.map(Some)
     }
 
     /// Loads the next instance while `current` serves, then swaps it in; a
@@ -212,25 +249,32 @@ impl<M: Load> Slot<M> {
     async fn overlap(&self, current: Option<Loaded<M>>, config: M::Config) -> Result<u64> {
         let settings = config.clone();
         let model = load::<M>(current.as_ref().map(|current| &*current.model), config).await?;
-        let generation = current.as_ref().map_or(1, |current| current.generation + 1);
-        self.install(model, generation, settings);
+        let generation = self.install(model, settings);
         if let Some(previous) = current {
-            retire(previous);
+            self.retire(previous);
         }
         Ok(generation)
     }
 
     /// Stops serving `current`, waits up to `drain` for the requests still
-    /// running on it, frees it, then loads the next instance. Gives the new
-    /// generation.
+    /// running on it and on the instances still retiring, frees it, then
+    /// loads the next instance. Gives the new generation.
     ///
     /// If the requests do not finish in time, `current` serves again. If the
     /// next instance fails to load, the previous settings load again; if
     /// those fail too, the model is failed.
-    async fn replace(&self, current: Loaded<M>, config: M::Config, drain: Duration) -> Result<u64> {
-        *self.write() = State::Loading;
-        if !drained(&current.model, drain).await {
-            *self.write() = State::Loaded(current);
+    async fn replace(
+        self: &Arc<Self>,
+        current: Loaded<M>,
+        config: M::Config,
+        drain: Duration,
+    ) -> Result<u64> {
+        self.write().state = State::Loading;
+        let _unfinished = Unfinished(Arc::clone(self));
+        let deadline = tokio::time::Instant::now().checked_add(drain);
+        let retiring = self.retiring();
+        if !drained(&current.model, deadline).await || !retired(&retiring, deadline).await {
+            self.write().state = State::Loaded(current);
             return Err(Error::new(
                 ErrorKind::Timeout,
                 format!(
@@ -251,20 +295,17 @@ impl<M: Load> Slot<M> {
 
         let settings = config.clone();
         let error = match load::<M>(None, config).await {
-            Ok(model) => {
-                self.install(model, generation + 1, settings);
-                return Ok(generation + 1);
-            }
+            Ok(model) => return Ok(self.install(model, settings)),
             Err(error) => error,
         };
-        let previous = self.settings().clone();
+        let previous = self.read().settings.clone();
         match load::<M>(None, previous.clone()).await {
             Ok(model) => {
                 tracing::warn!(
                     model = name::<M>(),
                     "the next model failed to load; the previous settings serve again"
                 );
-                self.install(model, generation + 1, previous);
+                self.install(model, previous);
             }
             Err(again) => {
                 tracing::error!(
@@ -272,10 +313,32 @@ impl<M: Load> Slot<M> {
                     error = &again as &dyn std::error::Error,
                     "the previous settings failed to load again; the model is failed"
                 );
-                *self.write() = State::Failed;
+                self.write().state = State::Failed;
             }
         }
         Err(error)
+    }
+
+    /// Frees a swapped-out instance once the requests still running on it
+    /// are done, on a blocking thread: freeing weights can take a while.
+    fn retire(&self, previous: Loaded<M>) {
+        self.retiring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(&previous.model));
+        tokio::spawn(async move {
+            let Loaded { model, generation } = previous;
+            drained(&model, None).await;
+            let _ = tokio::task::spawn_blocking(move || drop(model)).await;
+            tracing::info!(model = name::<M>(), generation, "previous model freed");
+        });
+    }
+
+    /// The instances still retiring.
+    fn retiring(&self) -> Vec<Weak<M>> {
+        let mut retiring = self.retiring.lock().unwrap_or_else(PoisonError::into_inner);
+        retiring.retain(|model| model.strong_count() > 0);
+        retiring.clone()
     }
 }
 
@@ -296,32 +359,49 @@ async fn load<M: Load>(current: Option<&M>, config: M::Config) -> Result<M> {
         .unwrap_or_else(|panic| Err(Error::from_panic(&*panic)))
 }
 
-/// Frees a swapped-out instance once the requests still running on it are
-/// done, on a blocking thread: freeing weights can take a while.
-fn retire<M: Load>(previous: Loaded<M>) {
-    tokio::spawn(async move {
-        let Loaded { model, generation } = previous;
-        drained(&model, Duration::MAX).await;
-        let _ = tokio::task::spawn_blocking(move || drop(model)).await;
-        tracing::info!(model = name::<M>(), generation, "previous model freed");
-    });
-}
-
-/// Waits up to `limit` for `model` to be held by the caller alone, the
-/// requests that held it done. Whether it is.
-async fn drained<M>(model: &Arc<M>, limit: Duration) -> bool {
-    let deadline = tokio::time::Instant::now().checked_add(limit);
+/// Waits until `done`, checking with a growing interval, up to `deadline`.
+/// Whether it is done.
+async fn wait_until(done: impl Fn() -> bool, deadline: Option<tokio::time::Instant>) -> bool {
     let mut wait = Duration::from_millis(10);
-    while Arc::strong_count(model) > 1 {
+    while !done() {
         let now = tokio::time::Instant::now();
         if deadline.is_some_and(|deadline| now >= deadline) {
             return false;
         }
-        let wait_until = deadline.map_or(now + wait, |deadline| deadline.min(now + wait));
-        tokio::time::sleep_until(wait_until).await;
+        let next = deadline.map_or(now + wait, |deadline| deadline.min(now + wait));
+        tokio::time::sleep_until(next).await;
         wait = (wait * 2).min(Duration::from_secs(1));
     }
     true
+}
+
+/// Waits up to `deadline` for `model` to be held by the caller alone, the
+/// requests that held it done. Whether it is.
+async fn drained<M>(model: &Arc<M>, deadline: Option<tokio::time::Instant>) -> bool {
+    wait_until(|| Arc::strong_count(model) == 1, deadline).await
+}
+
+/// Waits up to `deadline` for the `retiring` instances to be freed. Whether
+/// they are.
+async fn retired<M>(retiring: &[Weak<M>], deadline: Option<tokio::time::Instant>) -> bool {
+    wait_until(
+        || retiring.iter().all(|model| model.strong_count() == 0),
+        deadline,
+    )
+    .await
+}
+
+/// Fails a model that a load left loading when it stopped halfway, such as
+/// on a runtime that shut down, so a reload can load it from scratch.
+struct Unfinished<M: Load>(Arc<Slot<M>>);
+
+impl<M: Load> Drop for Unfinished<M> {
+    fn drop(&mut self) {
+        let mut inner = self.0.write();
+        if matches!(inner.state, State::Loading) {
+            inner.state = State::Failed;
+        }
+    }
 }
 
 /// The error for requests while a model is loading.
@@ -347,7 +427,7 @@ impl<M: Load> Check for ModelHandle<M> {
     }
 
     fn status(&self) -> CheckStatus {
-        match &*self.slot.read() {
+        match &self.slot.read().state {
             State::Loading => CheckStatus::Starting,
             State::Loaded(_) => CheckStatus::Up,
             State::Failed => CheckStatus::Failed,
@@ -535,5 +615,41 @@ mod tests {
             status(&app, Method::GET, LIVEZ).await,
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn a_first_load_cut_short_fails_the_model() {
+        /// Loads for an hour.
+        struct Slow;
+
+        crate::testing::model_settings!(SlowConfig = "slow");
+
+        impl Load for Slow {
+            type Config = SlowConfig;
+
+            async fn load(_: SlowConfig) -> Result<Self> {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(Self)
+            }
+        }
+
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let first = runtime();
+        let app: axum::Router =
+            first.block_on(async { Router::new().model::<Slow>().health(Probes::new()).into() });
+        // Its loader stops halfway with the runtime it ran on.
+        drop(first);
+
+        runtime().block_on(async {
+            assert_eq!(
+                status(&app, Method::GET, LIVEZ).await,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        });
     }
 }

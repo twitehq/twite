@@ -45,7 +45,8 @@ pub(crate) type ModelChecks = Arc<OnceLock<Vec<Arc<dyn Check>>>>;
 /// | [`Failed`](CheckStatus::Failed) | fails | fails |
 ///
 /// So readiness waits for every model to load and warm up, and liveness
-/// fails once one failed to, for the process to be restarted.
+/// fails once one failed to, for a supervisor, such as Kubernetes, to restart
+/// the process: twite does not exit on its own.
 ///
 /// ```
 /// use serde::Deserialize;
@@ -114,7 +115,8 @@ impl Probes {
     }
 
     /// Adds a check liveness watches: it fails once the check is
-    /// [`Failed`](CheckStatus::Failed), so the process is restarted.
+    /// [`Failed`](CheckStatus::Failed), so that a supervisor restarts the
+    /// process.
     pub fn liveness(mut self, check: impl Check + 'static) -> Self {
         self.liveness.push(Arc::new(check));
         self
