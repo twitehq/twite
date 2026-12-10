@@ -4,7 +4,7 @@
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use serde::de::IgnoredAny;
@@ -145,13 +145,13 @@ pub(crate) fn start_all(
     )
 }
 
-/// The models of an application, by type.
-///
-/// Public, in a private module, as the hidden methods of batch functions take
-/// it.
+/// The models of an application, by type, and the batchers of its batch
+/// endpoints, which it owns: dropping the application frees them.
 #[derive(Clone)]
-pub struct Registry {
+pub(crate) struct Registry {
     handles: Arc<HashMap<TypeId, Arc<dyn Started>>>,
+    /// The batchers, by endpoint, each a `Batcher` of its endpoint's types.
+    batchers: Arc<Mutex<HashMap<usize, Box<dyn Any + Send + Sync>>>>,
     /// How long a replacement waits for the requests still running on an
     /// instance: the application's request timeout.
     drain: Duration,
@@ -161,8 +161,40 @@ impl Default for Registry {
     fn default() -> Self {
         Self {
             handles: Arc::default(),
+            batchers: Arc::default(),
             drain: crate::config::ServerConfig::DEFAULT_TIMEOUT,
         }
+    }
+}
+
+/// A [`Registry`] that does not keep the application's models, nor its
+/// batchers: what a batcher reads models through, as the registry owns it.
+///
+/// Public, in a private module, as the hidden methods of batch functions take
+/// it.
+#[derive(Clone)]
+pub struct WeakRegistry {
+    handles: Weak<HashMap<TypeId, Arc<dyn Started>>>,
+    batchers: Weak<Mutex<HashMap<usize, Box<dyn Any + Send + Sync>>>>,
+    drain: Duration,
+}
+
+impl WeakRegistry {
+    /// The registry, while the application lives.
+    pub(crate) fn upgrade(&self) -> Option<Registry> {
+        Some(Registry {
+            handles: self.handles.upgrade()?,
+            batchers: self.batchers.upgrade()?,
+            drain: self.drain,
+        })
+    }
+}
+
+impl fmt::Debug for WeakRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WeakRegistry")
+            .field("live", &(self.handles.strong_count() > 0))
+            .finish_non_exhaustive()
     }
 }
 
@@ -172,9 +204,33 @@ impl Registry {
         Self { drain, ..self }
     }
 
-    /// Which application's registry this is: the same for its clones only.
-    pub(crate) fn id(&self) -> usize {
-        Arc::as_ptr(&self.handles).cast::<()>() as usize
+    /// A registry that does not keep this one's models.
+    pub(crate) fn downgrade(&self) -> WeakRegistry {
+        WeakRegistry {
+            handles: Arc::downgrade(&self.handles),
+            batchers: Arc::downgrade(&self.batchers),
+            drain: self.drain,
+        }
+    }
+
+    /// The batcher of the endpoint `endpoint`, started with `start` on its
+    /// first use in this application.
+    ///
+    /// # Panics
+    ///
+    /// If the endpoint's batcher is not a `B`.
+    pub(crate) fn batcher<B: Clone + Send + Sync + 'static>(
+        &self,
+        endpoint: usize,
+        start: impl FnOnce() -> B,
+    ) -> B {
+        let mut batchers = self.batchers.lock().unwrap_or_else(PoisonError::into_inner);
+        batchers
+            .entry(endpoint)
+            .or_insert_with(|| Box::new(start()))
+            .downcast_ref::<B>()
+            .expect("an endpoint's batcher has the endpoint's types")
+            .clone()
     }
 
     /// How long a replacement waits for the requests on an instance.

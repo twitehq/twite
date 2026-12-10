@@ -124,7 +124,7 @@ mod registry;
 
 pub(crate) use self::handle::{Loaded, ModelHandle, Swap};
 pub use self::models::{Models, Reloaded};
-pub(crate) use self::registry::{Registration, Registry, start_all};
+pub(crate) use self::registry::{Registration, Registry, WeakRegistry, start_all};
 
 /// A model's settings: a [`Config`] that names the model.
 ///

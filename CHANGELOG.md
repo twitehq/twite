@@ -94,7 +94,8 @@ and this project adheres to
     of an application: `TelemetryLayer` around `CatchPanicLayer`;
   - `batch`: `batch(f)` and `batch_blocking(f)` turn a batch function
     (`Batch<In>`, optionally after `State<T>`, to `Batch<Out>`) into an
-    endpoint that batches concurrent requests; `BatchLayer` does the same
+    endpoint that batches concurrent requests, its batcher owned by the
+    application, so dropping the application stops it; `BatchLayer` does the same
     for any `Service<Vec<In>>`, giving a `Batcher`. A `Schedule` decides
     when batches run: `Adaptive` (the default) learns batch latency and
     rejects requests that cannot meet a maximum latency, `Fixed` waits a
@@ -148,7 +149,7 @@ and this project adheres to
     serves on), free it, then load the next, answering `503` meanwhile; a
     failed load brings the previous settings back. A replacement also
     waits for instances earlier reloads swapped out, which requests may still
-    hold. `reload_if_changed` and
+    hold, until their destructors finish. `reload_if_changed` and
     `replace_if_changed` swap only for changed settings, such as on `SIGHUP`
     (see the `models` example); `settings::<M>()` gives the current ones.
     `Model::generation` numbers the instances, and

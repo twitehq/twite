@@ -189,20 +189,23 @@ fn watched(own: &[Arc<dyn Check>], models: &ModelChecks) -> Vec<Arc<dyn Check>> 
         .collect()
 }
 
-/// The names of the checks with `status`, joined.
-fn named(checks: &[Arc<dyn Check>], status: CheckStatus) -> String {
-    checks
-        .iter()
-        .filter(|check| check.status() == status)
-        .map(Check::name)
-        .collect::<Vec<_>>()
-        .join(", ")
+/// The names of the checks with each status, reading each status once, so
+/// that a check changing meanwhile is in one list or the other.
+fn observe(checks: &[Arc<dyn Check>]) -> (String, String) {
+    let (mut starting, mut failed) = (Vec::new(), Vec::new());
+    for check in checks {
+        match check.status() {
+            CheckStatus::Starting => starting.push(check.name()),
+            CheckStatus::Failed => failed.push(check.name()),
+            CheckStatus::Up => {}
+        }
+    }
+    (starting.join(", "), failed.join(", "))
 }
 
 /// The readiness probe: ready once every check is up.
 fn ready(checks: &[Arc<dyn Check>]) -> Result<StatusCode, Error> {
-    let starting = named(checks, CheckStatus::Starting);
-    let failed = named(checks, CheckStatus::Failed);
+    let (starting, failed) = observe(checks);
     let message = match (starting.is_empty(), failed.is_empty()) {
         (true, true) => return Ok(StatusCode::OK),
         (false, true) => format!("Not ready: {starting} still starting."),
@@ -214,7 +217,7 @@ fn ready(checks: &[Arc<dyn Check>]) -> Result<StatusCode, Error> {
 
 /// The liveness probe: alive until a check fails.
 fn live(checks: &[Arc<dyn Check>]) -> Result<StatusCode, Error> {
-    let failed = named(checks, CheckStatus::Failed);
+    let (_, failed) = observe(checks);
     if failed.is_empty() {
         Ok(StatusCode::OK)
     } else {
@@ -340,5 +343,26 @@ mod tests {
         assert_eq!(get(&app, "/healthz").await.status, StatusCode::OK);
         assert_eq!(get(&app, "/ready").await.status, StatusCode::OK);
         assert_eq!(get(&app, "/livez").await.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn readiness_reads_each_check_once() {
+        // Failed, then up, then failed again, read after read.
+        let reads = Arc::new(AtomicU8::new(0));
+        let flapping = check::from_fn("flapping", {
+            let reads = Arc::clone(&reads);
+            move || {
+                if reads.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+                    CheckStatus::Failed
+                } else {
+                    CheckStatus::Up
+                }
+            }
+        });
+        let app = axum::Router::from(Router::new().health(Probes::new().readiness(flapping)));
+
+        let reply = get(&app, "/readyz").await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 }

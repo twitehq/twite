@@ -535,7 +535,12 @@ fn pieces(path: &str) -> Vec<Piece<'_>> {
             pieces.push(Piece::Capture(name.trim_start_matches('*')));
             rest = after;
         } else {
-            let end = rest[1..].find(['{', '}']).map_or(rest.len(), |end| end + 1);
+            // Past the first character, whatever its length, as a lone
+            // brace is matched as is.
+            let first = rest.chars().next().map_or(1, char::len_utf8);
+            let end = rest[first..]
+                .find(['{', '}'])
+                .map_or(rest.len(), |end| end + first);
             pieces.push(Piece::Literal(&rest[..end]));
             rest = &rest[end..];
         }
@@ -567,22 +572,56 @@ fn template(path: &str) -> String {
         .collect()
 }
 
-/// Keeps the first of the parameters with the same location and name, such
-/// as from a handler reading `Query<T>` twice.
+/// Merges the parameters with the same location and name, such as from a
+/// handler reading `Query<T>` twice: one parameter, required if either is,
+/// of both schemas, as a value must pass both extractors.
 fn dedupe_parameters(operation: &mut Operation) {
-    let mut seen = HashSet::new();
-    operation.parameters.retain(|parameter| match parameter {
-        ReferenceOr::Item(parameter) => {
-            let location = match parameter {
-                Parameter::Query { .. } => "query",
-                Parameter::Header { .. } => "header",
-                Parameter::Path { .. } => "path",
-                Parameter::Cookie { .. } => "cookie",
-            };
-            seen.insert((location, parameter.parameter_data_ref().name.clone()))
+    let mut merged: Vec<ReferenceOr<Parameter>> = Vec::new();
+    for parameter in std::mem::take(&mut operation.parameters) {
+        let ReferenceOr::Item(parameter) = parameter else {
+            merged.push(parameter);
+            continue;
+        };
+        let same = merged.iter_mut().find_map(|seen| match seen {
+            ReferenceOr::Item(seen)
+                if location(seen) == location(&parameter)
+                    && seen.parameter_data_ref().name == parameter.parameter_data_ref().name =>
+            {
+                Some(seen)
+            }
+            _ => None,
+        });
+        match same {
+            Some(seen) => merge_parameter(seen, &parameter),
+            None => merged.push(ReferenceOr::Item(parameter)),
         }
-        ReferenceOr::Reference { .. } => true,
-    });
+    }
+    operation.parameters = merged;
+}
+
+/// Where a parameter is.
+fn location(parameter: &Parameter) -> &'static str {
+    match parameter {
+        Parameter::Query { .. } => "query",
+        Parameter::Header { .. } => "header",
+        Parameter::Path { .. } => "path",
+        Parameter::Cookie { .. } => "cookie",
+    }
+}
+
+/// Merges `other` into `parameter`, of the same location and name.
+fn merge_parameter(parameter: &mut Parameter, other: &Parameter) {
+    let other = other.parameter_data_ref();
+    let data = parameter.parameter_data_mut();
+    data.required |= other.required;
+    if let (ParameterSchemaOrContent::Schema(schema), ParameterSchemaOrContent::Schema(other)) =
+        (&mut data.format, &other.format)
+        && schema.json_schema != other.json_schema
+    {
+        schema.json_schema = schemars::json_schema!({
+            "allOf": [schema.json_schema.clone(), other.json_schema.clone()]
+        });
+    }
 }
 
 /// The extension where a `Path<T>` whose values have no names, a scalar, a
@@ -952,13 +991,22 @@ mod tests {
         async fn both(Path(first): Path<First>, Path((_, flag)): Path<(u32, bool)>) -> Json<bool> {
             Json(first.a > 0 && flag)
         }
+        #[derive(Deserialize, JsonSchema)]
+        struct PageText {
+            #[expect(dead_code, reason = "only its documentation is tested")]
+            page: String,
+        }
+
         async fn twice(_: Query<Page>, _: Query<Page>) {}
+        async fn conflicting(_: Query<PageText>, _: Query<Page>) {}
 
         let app: axum::Router = Router::new()
             .route("/status/{{name}}", status)
             .route("/items/{id}", item)
             .route("/both/{a}/{b}", both)
             .route("/twice", twice)
+            .route("/conflicting", conflicting)
+            .route("/caf{{é}}", status)
             .openapi(OpenApi::new("paths", "1.0.0"))
             .into();
         let document = testing::get(&app, "/openapi.json").await.body;
@@ -992,6 +1040,14 @@ mod tests {
             both.contains(&("b".to_owned(), "boolean".into())),
             "{both:?}"
         );
+        // A literal brace before a character of several bytes.
+        assert!(document["paths"]["/caf%7Bé%7D"].is_object(), "{document}");
+        // A parameter two extractors read must pass both.
+        let conflicting = &document["paths"]["/conflicting"]["post"]["parameters"];
+        assert_eq!(conflicting.as_array().unwrap().len(), 1, "{conflicting}");
+        let all_of = conflicting[0]["schema"]["allOf"].as_array().unwrap();
+        let types: Vec<&Value> = all_of.iter().map(|schema| &schema["type"]).collect();
+        assert_eq!(types, ["string", "integer"]);
         // A query read twice is one parameter.
         assert_eq!(
             parameters("/twice"),

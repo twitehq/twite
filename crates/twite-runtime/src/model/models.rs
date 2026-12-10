@@ -276,7 +276,9 @@ pub struct Reloaded {
     /// The new instance's generation: 1 for the first, one more for each
     /// reload.
     pub generation: u64,
-    /// How long loading and warming it up took, in seconds.
+    /// How long the whole swap took, in seconds: loading and warming up the
+    /// new instance, and, for a replacement, draining and freeing the
+    /// previous one first.
     pub seconds: f64,
 }
 
