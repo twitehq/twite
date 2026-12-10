@@ -574,7 +574,8 @@ fn template(path: &str) -> String {
 
 /// Merges the parameters with the same location and name, such as from a
 /// handler reading `Query<T>` twice: one parameter, required if either is,
-/// of both schemas, as a value must pass both extractors.
+/// of both schemas, as a value must pass both extractors; a plain string's
+/// adds nothing, as any value reads as one.
 fn dedupe_parameters(operation: &mut Operation) {
     let mut merged: Vec<ReferenceOr<Parameter>> = Vec::new();
     for parameter in std::mem::take(&mut operation.parameters) {
@@ -618,9 +619,19 @@ fn merge_parameter(parameter: &mut Parameter, other: &Parameter) {
         (&mut data.format, &other.format)
         && schema.json_schema != other.json_schema
     {
-        schema.json_schema = schemars::json_schema!({
-            "allOf": [schema.json_schema.clone(), other.json_schema.clone()]
-        });
+        // A parameter is text, which any string reads as is: a plain string
+        // adds nothing to the other schema, as an integer's `3` reads both
+        // as `"3"` and `3`.
+        let text = schemars::json_schema!({"type": "string"});
+        schema.json_schema = if schema.json_schema == text {
+            other.json_schema.clone()
+        } else if other.json_schema == text {
+            schema.json_schema.clone()
+        } else {
+            schemars::json_schema!({
+                "allOf": [schema.json_schema.clone(), other.json_schema.clone()]
+            })
+        };
     }
 }
 
@@ -1042,12 +1053,12 @@ mod tests {
         );
         // A literal brace before a character of several bytes.
         assert!(document["paths"]["/caf%7Bé%7D"].is_object(), "{document}");
-        // A parameter two extractors read must pass both.
-        let conflicting = &document["paths"]["/conflicting"]["post"]["parameters"];
-        assert_eq!(conflicting.as_array().unwrap().len(), 1, "{conflicting}");
-        let all_of = conflicting[0]["schema"]["allOf"].as_array().unwrap();
-        let types: Vec<&Value> = all_of.iter().map(|schema| &schema["type"]).collect();
-        assert_eq!(types, ["string", "integer"]);
+        // A parameter two extractors read must pass both: any value passes
+        // a plain string's, so the integer's is the schema.
+        assert_eq!(
+            parameters("/conflicting"),
+            [("page".to_owned(), "integer".into())]
+        );
         // A query read twice is one parameter.
         assert_eq!(
             parameters("/twice"),

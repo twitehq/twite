@@ -151,6 +151,7 @@ and this project adheres to
     waits for instances earlier reloads swapped out, which requests may still
     hold, until their destructors finish. `reload_if_changed` and
     `replace_if_changed` swap only for changed settings, such as on `SIGHUP`
+    (or, for a model that failed to load, any settings, to recover it)
     (see the `models` example); `settings::<M>()` gives the current ones.
     `Model::generation` numbers the instances, and
     the `twite.model.generation` and `twite.model.reloads` metrics follow

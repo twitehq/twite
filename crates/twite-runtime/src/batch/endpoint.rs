@@ -846,6 +846,54 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn state_holding_the_models_does_not_keep_the_application() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::model::{Load, Models};
+
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+
+        struct Kept;
+
+        impl Drop for Kept {
+            fn drop(&mut self) {
+                FREED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        crate::testing::model_settings!(KeptConfig = "kept");
+
+        impl Load for Kept {
+            type Config = KeptConfig;
+
+            async fn load(_: KeptConfig) -> Result<Self, Error> {
+                tokio::task::yield_now().await;
+                Ok(Self)
+            }
+        }
+
+        // The batcher keeps the state, which holds the models.
+        async fn echo(
+            State(_): State<Models>,
+            Batch(inputs): Batch<Json<u32>>,
+        ) -> Batch<Json<u32>> {
+            inputs.into_iter().collect()
+        }
+
+        let router = Router::new()
+            .route("/echo", batch(echo).schedule(Fixed::new(MS * 10)))
+            .model::<Kept>();
+        let models = router.models();
+        let app: axum::Router = router.with_state(models).into();
+        tokio::time::sleep(MS).await;
+        assert_eq!(testing::post(&app, "/echo", "2").await.body, 2);
+
+        drop(app);
+        tokio::time::sleep(MS * 100).await;
+        assert_eq!(FREED.load(Ordering::SeqCst), 1, "the model is freed");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn each_app_has_its_own_batcher_and_state() {
         let (first, second) = (Sizes::default(), Sizes::default());
         let (first_app, second_app) = (app(&first), app(&second));

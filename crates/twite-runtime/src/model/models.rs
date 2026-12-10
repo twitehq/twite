@@ -8,9 +8,9 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use twite_core::{Error, ErrorKind, Result};
 
-use super::{Load, ModelHandle, Registry, Swap, name};
+use super::{Load, ModelHandle, Registry, Swap, WeakRegistry, name};
 use crate::extract::FromRequestParts;
-use crate::sealed::{Sealed, Spec};
+use crate::sealed::Sealed;
 
 /// The application's models, to reload without downtime.
 ///
@@ -70,10 +70,15 @@ use crate::sealed::{Sealed, Spec};
 ///     .route("/admin/reload", reload)
 ///     .model::<Embedder>();
 /// ```
+///
+/// They do not keep the application: once it is dropped, every method fails,
+/// as with one not built.
 #[derive(Clone)]
 pub struct Models {
-    /// The application's registry, once it is built.
-    registry: Arc<OnceLock<Registry>>,
+    /// The application's registry, once it is built: weakly, so that
+    /// state holding the models, which the application's batchers keep,
+    /// does not keep the application.
+    registry: Arc<OnceLock<WeakRegistry>>,
 }
 
 impl Models {
@@ -85,9 +90,9 @@ impl Models {
     }
 
     /// Sets the models of the built application.
-    pub(crate) fn set(&self, registry: Registry) {
+    pub(crate) fn set(&self, registry: &Registry) {
         // Set once: the application is built once.
-        let _ = self.registry.set(registry);
+        let _ = self.registry.set(registry.downgrade());
     }
 
     /// Reloads the model `M` with its current settings, such as to read
@@ -123,7 +128,7 @@ impl Models {
     ///
     /// As [`replace_with`](Self::replace_with).
     pub async fn replace<M: Load>(&self) -> Result<Reloaded> {
-        self.swap::<M>(None, Swap::Replace(self.drain()?)).await
+        self.swap::<M>(None, Swap::Replace).await
     }
 
     /// Replaces the model `M` with an instance of `settings`, where memory
@@ -144,8 +149,7 @@ impl Models {
     /// running on the current instance do not finish in time, which then
     /// serves on.
     pub async fn replace_with<M: Load>(&self, settings: M::Config) -> Result<Reloaded> {
-        self.swap::<M>(Some(settings), Swap::Replace(self.drain()?))
-            .await
+        self.swap::<M>(Some(settings), Swap::Replace).await
     }
 
     /// Reloads the model `M` with `settings` if they differ from the ones of
@@ -162,7 +166,12 @@ impl Models {
     {
         let handle = self.handle::<M>()?;
         handle
-            .swap(Some(settings), Swap::Overlap, Some(PartialEq::eq))
+            .swap(
+                Some(settings),
+                Swap::Overlap,
+                Some(PartialEq::eq),
+                self.drain()?,
+            )
             .await
     }
 
@@ -179,8 +188,10 @@ impl Models {
         M: Load<Config: PartialEq>,
     {
         let handle = self.handle::<M>()?;
-        let how = Swap::Replace(self.drain()?);
-        handle.swap(Some(settings), how, Some(PartialEq::eq)).await
+        let drain = self.drain()?;
+        handle
+            .swap(Some(settings), Swap::Replace, Some(PartialEq::eq), drain)
+            .await
     }
 
     /// The settings of the model `M`'s current instance, or of its first
@@ -197,7 +208,7 @@ impl Models {
     /// Swaps the model `M`'s instance, whatever its settings.
     async fn swap<M: Load>(&self, settings: Option<M::Config>, how: Swap) -> Result<Reloaded> {
         let handle = self.handle::<M>()?;
-        let swapped = handle.swap(settings, how, None).await?;
+        let swapped = handle.swap(settings, how, None, self.drain()?).await?;
         Ok(swapped.expect("a swap of any settings runs"))
     }
 
@@ -218,14 +229,17 @@ impl Models {
 }
 
 impl Models {
-    /// The application's registry, once built.
-    fn registry(&self) -> Result<&Registry> {
-        self.registry.get().ok_or_else(|| {
-            Error::unavailable(
-                "The application is not built yet, or these are the models of a router merged or \
-                 nested into another: take them from the outermost one.",
-            )
-        })
+    /// The application's registry, once built and while it lives.
+    fn registry(&self) -> Result<Registry> {
+        self.registry
+            .get()
+            .and_then(WeakRegistry::upgrade)
+            .ok_or_else(|| {
+                Error::unavailable(
+                    "The application is not built yet, is gone, or these are the models of a \
+                     router merged or nested into another: take them from the outermost one.",
+                )
+            })
     }
 }
 
@@ -247,23 +261,10 @@ impl<S: Send + Sync> FromRequestParts<S> for Models {
                 .extensions
                 .get::<Registry>()
                 .map(|registry| Self {
-                    registry: Arc::new(OnceLock::from(registry.clone())),
+                    registry: Arc::new(OnceLock::from(registry.downgrade())),
                 })
                 .ok_or_else(|| Error::internal("the application's models are not set up")),
         )
-    }
-
-    fn describe(spec: &mut Spec<'_>) {
-        spec.document(|ctx, operation| {
-            crate::openapi::add_errors(
-                ctx,
-                operation,
-                &[
-                    (404, "The model is not registered."),
-                    (409, "The model is already reloading."),
-                ],
-            );
-        });
     }
 }
 
@@ -816,5 +817,45 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let replaced = models.replace_with::<Weights>(settings(3)).await.unwrap();
         assert_eq!(replaced.generation, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_stops_if_the_previous_instance_fails_to_be_freed() {
+        /// Panics when its first instance is freed.
+        struct Brittle;
+
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+        impl Drop for Brittle {
+            fn drop(&mut self) {
+                assert!(
+                    DROPS.fetch_add(1, Ordering::SeqCst) != 0,
+                    "the first instance does not free"
+                );
+            }
+        }
+
+        crate::testing::model_settings!(BrittleConfig = "brittle");
+
+        impl Load for Brittle {
+            type Config = BrittleConfig;
+
+            async fn load(_: BrittleConfig) -> Result<Self> {
+                tokio::task::yield_now().await;
+                Ok(Self)
+            }
+        }
+
+        let router = Router::new().model::<Brittle>().health(Probes::new());
+        let models = router.models();
+        let app = axum::Router::from(router);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let error = models.replace::<Brittle>().await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Internal);
+        assert_eq!(
+            testing::get(&app, LIVEZ).await.status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }

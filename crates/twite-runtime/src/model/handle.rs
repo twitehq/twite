@@ -50,7 +50,7 @@ enum State<M> {
 
 /// A loaded instance of a model, and which one it is.
 pub(crate) struct Loaded<M> {
-    pub(crate) model: Arc<M>,
+    pub(crate) model: Arc<Instance<M>>,
     /// 1 for the first instance, and one more for each one after.
     pub(crate) generation: u64,
 }
@@ -64,14 +64,31 @@ impl<M> Clone for Loaded<M> {
     }
 }
 
+/// An instance of a model, which says when it is freed: once the model is
+/// dropped, wherever that is, even if its destructor panics.
+pub(crate) struct Instance<M> {
+    pub(crate) model: M,
+    // After `model`, which is dropped first.
+    freed: Freed,
+}
+
+/// Set once dropped.
+struct Freed(Arc<AtomicBool>);
+
+impl Drop for Freed {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// How a swap replaces the instance.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Swap {
     /// Load the next instance while the current one serves.
     Overlap,
-    /// Drain the current instance, and the ones still retiring, within the
-    /// given time, free them, then load the next one.
-    Replace(Duration),
+    /// Drain the current instance, and the ones still retiring, free them,
+    /// then load the next one.
+    Replace,
 }
 
 /// Whether two settings are the same, for a swap only of changed ones.
@@ -135,16 +152,20 @@ impl<M: Load> ModelHandle<M> {
     /// and swaps it in, as `how` says: see [`Models`](super::Models). With
     /// `same`, not if a loaded instance serves with the same settings:
     /// `None`.
+    /// Instances still being freed are waited for up to `drain`: the
+    /// current one, by a replacement, and the retiring ones, by a
+    /// replacement or by a load that recovers a failed model.
     pub(crate) async fn swap(
         &self,
         config: Option<M::Config>,
         how: Swap,
         same: Option<Same<M::Config>>,
+        drain: Duration,
     ) -> Result<Option<Reloaded>> {
         let slot = Arc::clone(&self.slot);
         // On a task of its own, so that a caller going away, such as a
         // request, does not stop it halfway.
-        tokio::spawn(async move { slot.swap(config, how, same).await })
+        tokio::spawn(async move { slot.swap(config, how, same, drain).await })
             .await
             .unwrap_or_else(|error| Err(Error::internal(error)))
     }
@@ -172,7 +193,10 @@ impl<M: Load> Slot<M> {
         inner.generation += 1;
         let generation = inner.generation;
         inner.state = State::Loaded(Loaded {
-            model: Arc::new(model),
+            model: Arc::new(Instance {
+                model,
+                freed: Freed(Arc::default()),
+            }),
             generation,
         });
         inner.settings = settings;
@@ -190,6 +214,7 @@ impl<M: Load> Slot<M> {
         config: Option<M::Config>,
         how: Swap,
         same: Option<Same<M::Config>>,
+        drain: Duration,
     ) -> Result<Option<Reloaded>> {
         let Ok(_reloading) = self.reloading.try_lock() else {
             return Err(Error::conflict(format!(
@@ -214,9 +239,13 @@ impl<M: Load> Slot<M> {
             (current, config)
         };
         let started = Instant::now();
-        let outcome = match how {
-            Swap::Replace(drain) => self.replace(current, config, drain).await,
-            Swap::Overlap => self.overlap(current, config).await,
+        let outcome = match (how, current) {
+            (Swap::Replace, current) => self.replace(current, config, drain).await,
+            (Swap::Overlap, Some(current)) => self.overlap(Some(current), config).await,
+            // A failed model has no instance to load next to: it loads once
+            // the instances still retiring, as a replacement stopped halfway
+            // can leave, are freed.
+            (Swap::Overlap, None) => self.replace(None, config, drain).await,
         };
         let outcome = outcome.map(|generation| Reloaded {
             model: name::<M>(),
@@ -249,7 +278,7 @@ impl<M: Load> Slot<M> {
     /// failure leaves `current` serving. Gives the new generation.
     async fn overlap(&self, current: Option<Loaded<M>>, config: M::Config) -> Result<u64> {
         let settings = config.clone();
-        let model = load::<M>(current.as_ref().map(|current| &*current.model), config).await?;
+        let model = load::<M>(current.as_ref().map(|current| &current.model.model), config).await?;
         let generation = self.install(model, settings);
         if let Some(previous) = current {
             self.retire(previous);
@@ -301,12 +330,16 @@ impl<M: Load> Slot<M> {
         if let Some(Loaded { model, generation }) = unfinished.take() {
             // Recorded, so that a replacement after this one stops halfway
             // waits for it too.
-            let freed = self.record_retiring();
-            let _ = tokio::task::spawn_blocking(move || {
-                drop(model);
-                freed.store(true, Ordering::Release);
-            })
-            .await;
+            self.record_retiring(&model);
+            let disposed = tokio::task::spawn_blocking(move || drop(model)).await;
+            if let Err(error) = disposed {
+                // Its memory may not be freed: the next one does not load.
+                self.write().state = State::Failed;
+                return Err(Error::internal(format!(
+                    "the model `{}` failed to be freed: {error}",
+                    name::<M>()
+                )));
+            }
             tracing::info!(
                 model = name::<M>(),
                 generation,
@@ -347,27 +380,21 @@ impl<M: Load> Slot<M> {
     /// Frees a swapped-out instance once the requests still running on it
     /// are done, on a blocking thread: freeing weights can take a while.
     fn retire(&self, previous: Loaded<M>) {
-        let freed = self.record_retiring();
+        self.record_retiring(&previous.model);
         tokio::spawn(async move {
             let Loaded { model, generation } = previous;
             drained(&model, None, 1).await;
-            let _ = tokio::task::spawn_blocking(move || {
-                drop(model);
-                freed.store(true, Ordering::Release);
-            })
-            .await;
+            let _ = tokio::task::spawn_blocking(move || drop(model)).await;
             tracing::info!(model = name::<M>(), generation, "previous model freed");
         });
     }
 
-    /// Records an instance being retired, forgetting the ones freed, and
-    /// gives where to say it is.
-    fn record_retiring(&self) -> Arc<AtomicBool> {
-        let freed = Arc::new(AtomicBool::new(false));
+    /// Records an instance being retired, forgetting the ones freed. Its
+    /// record is set by the instance itself, once dropped, whoever drops it.
+    fn record_retiring(&self, instance: &Instance<M>) {
         let mut retiring = self.retiring.lock().unwrap_or_else(PoisonError::into_inner);
         retiring.retain(|freed| !freed.load(Ordering::Acquire));
-        retiring.push(Arc::clone(&freed));
-        freed
+        retiring.push(Arc::clone(&instance.freed.0));
     }
 
     /// The instances still retiring.
@@ -763,12 +790,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_retiring_instance_is_freed_once_its_destructor_is_done() {
-        /// Takes a while to free.
+        use std::sync::Mutex;
+        use std::sync::mpsc::{Receiver, channel};
+
+        /// Started freeing, and what lets it finish: the first instance's.
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static RELEASE: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+
+        /// Frees once released.
         struct Heavy;
 
         impl Drop for Heavy {
             fn drop(&mut self) {
-                std::thread::sleep(Duration::from_millis(300));
+                let release = RELEASE.lock().unwrap().take();
+                if let Some(release) = release {
+                    STARTED.store(true, Ordering::SeqCst);
+                    let _ = release.recv();
+                }
             }
         }
 
@@ -783,17 +821,24 @@ mod tests {
             }
         }
 
+        let (release, waiting) = channel();
+        *RELEASE.lock().unwrap() = Some(waiting);
         let handle = ModelHandle::<Heavy>::start(HeavyConfig {});
         while handle.loaded().is_err() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        handle.swap(None, Swap::Overlap, None).await.unwrap();
+        let drain = Duration::from_secs(60);
+        handle.swap(None, Swap::Overlap, None, drain).await.unwrap();
 
-        // Unheld, the first instance is dropping: not yet freed.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Unheld, the first instance is dropping: not freed until released.
+        while !STARTED.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let retiring = handle.slot.retiring();
-        let soon = tokio::time::Instant::now() + Duration::from_millis(10);
-        assert!(!freed(&retiring, Some(soon)).await);
+        assert_eq!(retiring.len(), 1);
+        assert!(!retiring[0].load(Ordering::Acquire));
+
+        release.send(()).unwrap();
         assert!(freed(&retiring, None).await);
         assert!(
             handle.slot.retiring().is_empty(),

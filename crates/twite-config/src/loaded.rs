@@ -35,19 +35,23 @@ impl LoadedConfig {
     ///
     /// If `TWITE_CONFIG` names a file that does not exist.
     pub fn load() -> Result<Self, ConfigError> {
-        let file = std::env::var_os(CONFIG_FILE_VAR).map(PathBuf::from);
-        let toml = match file {
+        let file = match std::env::var_os(CONFIG_FILE_VAR).map(PathBuf::from) {
             Some(path) if !path.is_file() => {
                 return Err(ConfigError::new(format!(
                     "{CONFIG_FILE_VAR} names {}, which is not a file",
                     path.display()
                 )));
             }
-            Some(path) => Toml::file_exact(path),
-            None => Toml::file_exact(DEFAULT_CONFIG_FILE),
+            Some(path) => Some(path),
+            // The default file is read only if there is one.
+            None => Some(PathBuf::from(DEFAULT_CONFIG_FILE)).filter(|path| path.is_file()),
         };
+        let mut figment = Figment::new();
+        if let Some(file) = file {
+            figment = figment.merge(Toml::file_exact(file));
+        }
         Ok(Self {
-            figment: Figment::new().merge(toml).merge(environment()),
+            figment: figment.merge(environment()),
         })
     }
 
@@ -88,13 +92,23 @@ impl LoadedConfig {
     /// If the section does not deserialize into `T`: the error names the
     /// setting and where it came from.
     pub fn section<T: DeserializeOwned>(&self, name: &str) -> Result<T, ConfigError> {
-        // An empty section, under the configuration's.
-        let empty = Serialized::default(name, Dict::new());
-        self.figment
-            .clone()
-            .join(empty)
+        if self.figment.contains(name) {
+            return self.figment.extract_inner(name).map_err(ConfigError::from);
+        }
+        // Without the section, an empty one: its errors are of the section
+        // missing, not of where an empty one would come from.
+        Figment::from(Serialized::default(name, Dict::new()))
             .extract_inner(name)
-            .map_err(ConfigError::from)
+            .map_err(|error| {
+                let reasons: Vec<String> = error
+                    .into_iter()
+                    .map(|error| error.kind.to_string())
+                    .collect();
+                ConfigError::new(format!(
+                    "the section [{name}] is missing: {}",
+                    reasons.join("; ")
+                ))
+            })
     }
 
     /// Whether the configuration has the section `name`.
@@ -176,6 +190,14 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("missing field `weights`"), "{error}");
+        assert!(
+            error.contains("the section [models.embedder] is missing"),
+            "{error}"
+        );
+        assert!(
+            !error.contains(".rs"),
+            "no source of the empty section: {error}"
+        );
 
         let config = LoadedConfig::from_toml("[models.embedder]\nweights = \"e.bin\"").unwrap();
         let embedder: Embedder = config.get().unwrap();
@@ -246,7 +268,10 @@ mod tests {
     fn a_named_file_must_exist_but_the_default_one_need_not() {
         Jail::expect_with(|jail| {
             assert!(!std::path::Path::new(DEFAULT_CONFIG_FILE).exists());
-            assert!(!LoadedConfig::load().unwrap().contains("server"));
+            let config = LoadedConfig::load().unwrap();
+            assert!(!config.contains("server"));
+            // Sections read without the file, as their defaults.
+            assert_eq!(config.get::<Server>().unwrap(), Server::default());
 
             jail.set_env("TWITE_CONFIG", "/no/such/twite.toml");
             assert!(LoadedConfig::load().is_err());

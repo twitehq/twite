@@ -155,11 +155,11 @@ impl Probes {
         axum::Router::new()
             .route(
                 &readiness_path,
-                get(move || std::future::ready(ready(&watched(&readiness, &ready_models)))),
+                get(move || std::future::ready(ready(watched(&readiness, &ready_models)))),
             )
             .route(
                 &liveness_path,
-                get(move || std::future::ready(live(&watched(&liveness, &live_models)))),
+                get(move || std::future::ready(live(watched(&liveness, &live_models)))),
             )
     }
 }
@@ -182,16 +182,16 @@ impl fmt::Debug for Probes {
 }
 
 /// A probe's checks: its own, and the models'.
-fn watched(own: &[Arc<dyn Check>], models: &ModelChecks) -> Vec<Arc<dyn Check>> {
-    own.iter()
-        .chain(models.get().into_iter().flatten())
-        .cloned()
-        .collect()
+fn watched<'a>(
+    own: &'a [Arc<dyn Check>],
+    models: &'a ModelChecks,
+) -> impl Iterator<Item = &'a Arc<dyn Check>> {
+    own.iter().chain(models.get().into_iter().flatten())
 }
 
 /// The names of the checks with each status, reading each status once, so
 /// that a check changing meanwhile is in one list or the other.
-fn observe(checks: &[Arc<dyn Check>]) -> (String, String) {
+fn observe<'a>(checks: impl Iterator<Item = &'a Arc<dyn Check>>) -> (String, String) {
     let (mut starting, mut failed) = (Vec::new(), Vec::new());
     for check in checks {
         match check.status() {
@@ -204,7 +204,7 @@ fn observe(checks: &[Arc<dyn Check>]) -> (String, String) {
 }
 
 /// The readiness probe: ready once every check is up.
-fn ready(checks: &[Arc<dyn Check>]) -> Result<StatusCode, Error> {
+fn ready<'a>(checks: impl Iterator<Item = &'a Arc<dyn Check>>) -> Result<StatusCode, Error> {
     let (starting, failed) = observe(checks);
     let message = match (starting.is_empty(), failed.is_empty()) {
         (true, true) => return Ok(StatusCode::OK),
@@ -216,7 +216,7 @@ fn ready(checks: &[Arc<dyn Check>]) -> Result<StatusCode, Error> {
 }
 
 /// The liveness probe: alive until a check fails.
-fn live(checks: &[Arc<dyn Check>]) -> Result<StatusCode, Error> {
+fn live<'a>(checks: impl Iterator<Item = &'a Arc<dyn Check>>) -> Result<StatusCode, Error> {
     let (_, failed) = observe(checks);
     if failed.is_empty() {
         Ok(StatusCode::OK)

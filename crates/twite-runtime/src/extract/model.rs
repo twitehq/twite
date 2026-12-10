@@ -54,7 +54,7 @@ impl<M: Load> Deref for Model<M> {
     type Target = M;
 
     fn deref(&self) -> &M {
-        &self.0.model
+        &self.0.model.model
     }
 }
 
