@@ -121,8 +121,12 @@ impl Models {
     /// [`Conflict`](ErrorKind::Conflict) with the code
     /// [`MODEL_RELOADING`](super::MODEL_RELOADING) while `M` already
     /// reloads; an [`Unavailable`](ErrorKind::Unavailable) one while it
-    /// first loads, or before the application is built; and a
-    /// [`NotFound`](ErrorKind::NotFound) one if `M` is not registered.
+    /// first loads, or before the application is built; a
+    /// [`NotFound`](ErrorKind::NotFound) one if `M` is not registered; and,
+    /// for a failed `M`, which loads from scratch, an
+    /// [`Internal`](ErrorKind::Internal) one with the code
+    /// [`MODEL_NOT_FREED`](super::MODEL_NOT_FREED) if an earlier instance's
+    /// destructor panicked.
     pub async fn reload_with<M: Load>(&self, settings: M::Config) -> Result<Reloaded> {
         self.swap::<M>(Some(settings), Swap::Overlap).await
     }
@@ -154,7 +158,10 @@ impl Models {
     /// [`Timeout`](ErrorKind::Timeout) with the code
     /// [`MODEL_STILL_IN_USE`](super::MODEL_STILL_IN_USE) if the requests
     /// running on the current instance do not finish in time, which then
-    /// serves on.
+    /// serves on; and an [`Internal`](ErrorKind::Internal) one with the code
+    /// [`MODEL_NOT_FREED`](super::MODEL_NOT_FREED), the current instance
+    /// serving on, if an earlier instance's destructor panicked: its memory
+    /// may not be free, so no replacement loads until the process restarts.
     pub async fn replace_with<M: Load>(&self, settings: M::Config) -> Result<Reloaded> {
         self.swap::<M>(Some(settings), Swap::Replace).await
     }

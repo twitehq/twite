@@ -57,7 +57,7 @@
 //! leaves out.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use aide::generate::{GenContext, in_context};
@@ -239,6 +239,7 @@ impl OpenApi {
                 .collect()
         });
         let mut docs = aide::axum::ApiRouter::<()>::new();
+        // Each at its own path: see `check_paths`.
         for (path, method, operation) in operations {
             docs = docs.api_route_docs(
                 &path,
@@ -257,6 +258,24 @@ impl OpenApi {
         };
         let _ = docs.finish_api(&mut document);
         document
+    }
+}
+
+/// Panics if two of `operations`, distinct routes to the application, have
+/// one path in the document, which can show only one of them: such as
+/// `/a/{*rest}` and `/a/{rest}`, or `/a/{{b}}` and `/a/%7Bb%7D`.
+pub(crate) fn check_paths(operations: &[Documented]) {
+    let mut seen = HashMap::new();
+    for documented in operations {
+        let path = template(&documented.path);
+        if let Some(other) = seen.insert((path.clone(), documented.method), &documented.path) {
+            panic!(
+                "the routes `{other}` and `{}` are both `{} {path}` in the API document: \
+                 change one",
+                documented.path,
+                documented.method.to_uppercase(),
+            );
+        }
     }
 }
 
@@ -647,6 +666,10 @@ pub(crate) fn both(schema: &serde_json::Value, other: &serde_json::Value) -> ser
 /// in order, or `{"each": schema}` for one schema for every value.
 pub(crate) const PATH_SCHEMAS: &str = "x-twite-path-schemas";
 
+/// The extension naming the captures [`PATH_SCHEMAS`] does not cover, such
+/// as a task route's `task_id`, which its endpoint's `Path<T>` never reads.
+pub(crate) const PATH_NOT_UNNAMED: &str = "x-twite-path-not-unnamed";
+
 /// Makes every capture of `path`, a route's, a required path parameter, and
 /// removes the path parameters it does not capture; adding the ones
 /// the operation does not document: of the schemas a scalar or tuple
@@ -658,6 +681,11 @@ fn add_path_parameters(path: &str, operation: &mut Operation) {
         Some(serde_json::Value::Object(mut each)) => (Vec::new().into_iter(), each.remove("each")),
         _ => (Vec::new().into_iter(), None),
     };
+    let not_unnamed: Vec<String> = operation
+        .extensions
+        .shift_remove(PATH_NOT_UNNAMED)
+        .and_then(|names| serde_json::from_value(names).ok())
+        .unwrap_or_default();
     let names = captures(path);
     // A `Path<T>` struct's fields the path does not capture, such as an
     // optional one, are not parameters: OpenAPI requires a placeholder.
@@ -670,7 +698,11 @@ fn add_path_parameters(path: &str, operation: &mut Operation) {
     for name in names {
         // Every capture has its place in a tuple's schemas, documented by
         // another extractor or not.
-        let unnamed = schemas.next().or_else(|| each.clone());
+        let unnamed = if not_unnamed.iter().any(|not| not == name) {
+            None
+        } else {
+            schemas.next().or_else(|| each.clone())
+        };
         let mut documented = false;
         for parameter in &mut operation.parameters {
             if let ReferenceOr::Item(Parameter::Path { parameter_data, .. }) = parameter
@@ -764,9 +796,10 @@ fn relative(from: &str, to: &str) -> String {
     let from: Vec<&str> = from.trim_start_matches('/').split('/').collect();
     let directories = &from[..from.len() - 1];
     let to: Vec<&str> = to.trim_start_matches('/').split('/').collect();
+    // Directories alone: `/spec` from `/spec/ui` is the file `spec`, up one.
     let common = directories
         .iter()
-        .zip(&to)
+        .zip(&to[..to.len() - 1])
         .take_while(|(a, b)| a == b)
         .count();
     let mut parts: Vec<&str> = vec![".."; directories.len() - common];
@@ -969,6 +1002,7 @@ mod tests {
             .route("/listed/{a}/{b}", listed)
             .route("/mapped/{c}/{d}", mapped)
             .route("/jobs/{id}", task(job))
+            .route("/runs/{run}", task(listed))
             .route("/count", count)
             .nest("/users", users)
             .openapi(OpenApi::new("embedder", "1.0.0").description("Embeds texts."))
@@ -988,6 +1022,21 @@ mod tests {
         };
         assert_eq!(served("/openapi.json").await, ".");
         assert_eq!(served("/v1/openapi.json").await, "..");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the routes `/status/{{name}}` and `/status/%7Bname%7D` are both \
+                    `POST /status/%7Bname%7D` in the API document"
+    )]
+    fn two_routes_at_one_document_path_are_refused() {
+        async fn empty() {}
+
+        let _: axum::Router = Router::new()
+            .route("/status/{{name}}", empty)
+            .route("/status/%7Bname%7D", empty)
+            .openapi(OpenApi::new("paths", "1.0.0"))
+            .into();
     }
 
     #[tokio::test]
@@ -1383,6 +1432,19 @@ mod tests {
             .find(|parameter| parameter["name"] == "id")
             .unwrap();
         assert_eq!(id["schema"]["type"], "integer");
+        // A list's schema is for the endpoint's values, not the task's id.
+        let status = &document["paths"]["/runs/{run}/tasks/{task_id}"]["get"]["parameters"];
+        let types: Vec<(&str, &str)> = status
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|parameter| parameter["in"] == "path")
+            .map(|parameter| {
+                let name = parameter["name"].as_str().unwrap();
+                (name, parameter["schema"]["type"].as_str().unwrap_or("?"))
+            })
+            .collect();
+        assert_eq!(types, [("task_id", "string"), ("run", "integer")]);
         assert!(
             !serde_json::to_string(&document)
                 .unwrap()
@@ -1482,6 +1544,26 @@ mod tests {
         assert_eq!(testing::get(&app, "/").await.status, StatusCode::OK);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn an_applications_head_handler_at_the_documents_path_is_limited() {
+        async fn slow() {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+        let head: axum::Router = axum::Router::new().route("/openapi.json", axum::routing::head(slow));
+        let app: axum::Router = Router::new()
+            .merge(head)
+            .limits(crate::endpoint::Limits::new().timeout(std::time::Duration::from_secs(1)))
+            .openapi(OpenApi::new("head", "1.0.0"))
+            .into();
+
+        let head = testing::request(axum::http::Method::HEAD, "/openapi.json", None);
+        assert_eq!(
+            testing::send(&app, head).await.status,
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(testing::get(&app, "/openapi.json").await.status, StatusCode::OK);
+    }
+
     #[test]
     fn errors_merge_with_a_response_for_the_status() {
         let operation = aide::generate::in_context(|ctx| {
@@ -1531,6 +1613,8 @@ mod tests {
         assert_eq!(relative("/v1/docs", "/openapi.json"), "../openapi.json");
         assert_eq!(relative("/docs/", "/openapi.json"), "../openapi.json");
         assert_eq!(relative("/docs", "/"), "./");
+        assert_eq!(relative("/spec/ui", "/spec"), "../spec");
+        assert_eq!(relative("/spec/ui", "/spec/v1.json"), "v1.json");
         assert_eq!(relative("/docs", "/api:v1"), "./api:v1");
         assert_eq!(relative("/docs", "/v1/api:x"), "v1/api:x");
         assert_eq!(

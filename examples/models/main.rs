@@ -50,8 +50,13 @@ impl Load for Sentiment {
     /// Loads the model, slowly, as a real one would.
     async fn load(config: SentimentConfig) -> twite::Result<Self> {
         tokio::time::sleep(Duration::from_secs(2)).await;
+        // Lowercase, as the words of a request are.
         Ok(Self {
-            positive: config.positive,
+            positive: config
+                .positive
+                .iter()
+                .map(|word| word.to_lowercase())
+                .collect(),
         })
     }
 }
@@ -67,13 +72,11 @@ async fn classify(model: Model<Sentiment>, Json(text): Json<String>) -> Json<boo
     Json(model.is_positive(&text))
 }
 
-/// Reloads the models whose settings changed, on each `SIGHUP`.
+/// Reloads the models whose settings changed, on each of `hangups`.
 #[cfg(unix)]
-async fn reload_on_hangup(models: Models) -> std::io::Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
+async fn reload_on_hangup(mut hangups: tokio::signal::unix::Signal, models: Models) {
     use twite::model::MODEL_LOADING;
 
-    let mut hangups = signal(SignalKind::hangup())?;
     while hangups.recv().await.is_some() {
         let settings = LoadedConfig::load().and_then(|config| settings(&config));
         let reloaded = match settings {
@@ -92,7 +95,6 @@ async fn reload_on_hangup(models: Models) -> std::io::Result<()> {
             Err(error) => tracing::error!(%error, "reload failed"),
         }
     }
-    Ok(())
 }
 
 /// The model's settings, of a configuration whose `[models]` names no other
@@ -129,8 +131,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .health(Probes::new())
         .config(&config)?
         .layer(middleware::Layers::new());
+    // Listened for before serving, so that failing to is an error here.
     #[cfg(unix)]
-    tokio::spawn(reload_on_hangup(app.models()));
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let hangups = signal(SignalKind::hangup())?;
+        tokio::spawn(reload_on_hangup(hangups, app.models()));
+    }
 
     let listener = TcpListener::bind("127.0.0.1:3000").await?;
     twite::serve(listener, app).await?;

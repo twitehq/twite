@@ -279,7 +279,9 @@ where
     ///
     /// # Panics
     ///
-    /// If the router already has one.
+    /// If the router already has one. Building the application panics if
+    /// two of its routes have one path in the document, which can show only
+    /// one: such as `/a/{*rest}` and `/a/{rest}`.
     pub fn openapi(mut self, openapi: OpenApi) -> Self {
         assert!(
             self.app.openapi.is_none(),
@@ -535,6 +537,9 @@ impl Router {
             .max_concurrency
             .map(|max| Arc::new(Semaphore::new(max.get())));
 
+        if app.openapi.is_some() {
+            openapi::check_paths(&operations);
+        }
         // Last, as nothing after can fail: the models start, and the
         // document and the probes' checks are set.
         let tasks = app.tasks.unwrap_or_default();

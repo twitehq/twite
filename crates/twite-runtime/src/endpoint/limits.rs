@@ -203,9 +203,10 @@ async fn enforce(
 #[derive(Debug)]
 pub(crate) struct ServerLimits {
     pub(crate) endpoints: BTreeSet<String>,
-    /// The routes outside the application's limits for `GET` and `HEAD`:
-    /// the health probes, metrics, and API document. Another method at one of
-    /// their paths, such as an endpoint's `POST`, is within the limits.
+    /// The routes outside the application's limits for `GET`: the health
+    /// probes, metrics, and API document. Another method at one of their
+    /// paths, such as an endpoint's `POST`, or an application's own `HEAD`
+    /// handler, which axum prefers to theirs, is within the limits.
     pub(crate) unlimited: BTreeSet<String>,
     pub(crate) defaults: Defaults,
     /// One permit per request the application may handle at once.
@@ -221,7 +222,9 @@ pub(crate) async fn enforce_defaults(
     next: Next,
 ) -> Response {
     let route = telemetry::route(request.extensions().get::<MatchedPath>());
-    let reads = matches!(*request.method(), Method::GET | Method::HEAD);
+    // `GET` alone: axum refuses another handler for it at their paths, but
+    // not a `HEAD` one, which it then runs in place of theirs.
+    let reads = request.method() == Method::GET;
     let (unlimited, endpoint) = (
         reads && server.unlimited.contains(route),
         server.endpoints.contains(route),

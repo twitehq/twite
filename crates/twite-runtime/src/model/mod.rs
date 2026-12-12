@@ -118,6 +118,13 @@ pub const MODEL_RELOADING: &str = "model_reloading";
 /// The current instance serves on.
 pub const MODEL_STILL_IN_USE: &str = "model_still_in_use";
 
+/// The code of errors for replacing a model, or recovering it, after an
+/// earlier instance's destructor panicked.
+///
+/// Its memory may not be free for another: reloads that load next to the
+/// current instance still swap.
+pub const MODEL_NOT_FREED: &str = "model_not_freed";
+
 mod handle;
 mod models;
 mod registry;

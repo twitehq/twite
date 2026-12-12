@@ -216,6 +216,11 @@ fn route(
                 .extensions
                 .insert(openapi::PATH_SCHEMAS.to_owned(), schemas);
         }
+        // Not the task's id, which the endpoint does not read.
+        operation.extensions.insert(
+            openapi::PATH_NOT_UNNAMED.to_owned(),
+            serde_json::json!(["task_id"]),
+        );
         <Path<TaskId> as FromRequestParts<()>>::describe(&mut Spec::operation(ctx, &mut operation));
         build(ctx, &mut operation);
         openapi::add_errors(

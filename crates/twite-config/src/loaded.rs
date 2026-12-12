@@ -1,6 +1,7 @@
 //! [`LoadedConfig`]: the configuration file and environment, loaded.
 
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use figment::Figment;
 use figment::providers::{Env, Format as _, Serialized, Toml};
@@ -33,19 +34,19 @@ impl LoadedConfig {
     ///
     /// # Errors
     ///
-    /// If `TWITE_CONFIG` names a file that does not exist, or the file does
-    /// not parse.
+    /// If `TWITE_CONFIG` names a file that does not exist, or if the file,
+    /// named or the default one, is not a file, such as a directory or a
+    /// link to nothing, cannot be read, or does not parse.
     pub fn load() -> Result<Self, ConfigError> {
         let file = match std::env::var_os(CONFIG_FILE_VAR).map(PathBuf::from) {
-            Some(path) if !path.is_file() => {
-                return Err(ConfigError::new(format!(
-                    "{CONFIG_FILE_VAR} names {}, which is not a file",
+            Some(path) => Some(file(&path)?.ok_or_else(|| {
+                ConfigError::new(format!(
+                    "{CONFIG_FILE_VAR} names {}, which does not exist",
                     path.display()
-                )));
-            }
-            Some(path) => Some(path),
+                ))
+            })?),
             // The default file is read only if there is one.
-            None => Some(PathBuf::from(DEFAULT_CONFIG_FILE)).filter(|path| path.is_file()),
+            None => file(Path::new(DEFAULT_CONFIG_FILE))?,
         };
         let mut figment = Figment::new();
         if let Some(file) = file {
@@ -120,6 +121,24 @@ impl LoadedConfig {
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
         self.figment.contains(name)
+    }
+}
+
+/// The configuration file at `path`, or `None` if nothing is there: what is
+/// there, but not a file to read, such as a directory or a link to nothing,
+/// is an error.
+fn file(path: &Path) -> Result<Option<PathBuf>, ConfigError> {
+    let invalid = |why: String| ConfigError::new(format!("{} {why}", path.display()));
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(path.to_owned())),
+        Ok(_) => Err(invalid("is not a file".to_owned())),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+                _ => Err(invalid("is a link to nothing".to_owned())),
+            }
+        }
+        Err(error) => Err(invalid(format!("cannot be read: {error}"))),
     }
 }
 
@@ -272,6 +291,8 @@ mod tests {
     )]
     fn a_named_file_must_exist_but_the_default_one_need_not() {
         Jail::expect_with(|jail| {
+            // Not read from the environment the test runs in.
+            jail.clear_env();
             assert!(!std::path::Path::new(DEFAULT_CONFIG_FILE).exists());
             let config = LoadedConfig::load().unwrap();
             assert!(!config.contains("server"));
@@ -285,6 +306,21 @@ mod tests {
             jail.create_file("broken.toml", "[models.sentiment\npositive = []")?;
             jail.set_env("TWITE_CONFIG", "broken.toml");
             assert!(LoadedConfig::load().is_err());
+
+            // A default one that is not a file is an error, not missing.
+            jail.clear_env();
+            std::fs::create_dir(DEFAULT_CONFIG_FILE).unwrap();
+            let error = LoadedConfig::load().unwrap_err().to_string();
+            assert!(error.contains("is not a file"), "{error}");
+            std::fs::remove_dir(DEFAULT_CONFIG_FILE).unwrap();
+
+            // Nor one that links to nothing.
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink("gone.toml", DEFAULT_CONFIG_FILE).unwrap();
+                let error = LoadedConfig::load().unwrap_err().to_string();
+                assert!(error.contains("a link to nothing"), "{error}");
+            }
             Ok(())
         });
     }

@@ -83,7 +83,8 @@ pub const TASK_FINISHED: &str = "twite.task.finished";
 pub const TASK_DURATION: &str = "twite.task.duration";
 /// Which instance of each model serves, by `model`.
 ///
-/// 1 for the first, and one more for each reload.
+/// 1 for the first, and one more for each reload; 0 while none serves, as
+/// while one loads in place of another, or after it failed.
 pub const MODEL_GENERATION: &str = "twite.model.generation";
 /// How many reloads finished, by `model` and `outcome`: `succeeded` or
 /// `failed`.
@@ -125,7 +126,10 @@ pub fn describe() {
     describe_gauge!(TASK_ACTIVE, "How many tasks are pending or running.");
     describe_counter!(TASK_FINISHED, "How many tasks finished.");
     describe_histogram!(TASK_DURATION, Unit::Seconds, "How long task handlers ran.");
-    describe_gauge!(MODEL_GENERATION, "Which instance of each model serves.");
+    describe_gauge!(
+        MODEL_GENERATION,
+        "Which instance of each model serves, 0 while none does."
+    );
     describe_counter!(MODEL_RELOADS, "How many model reloads finished.");
 }
 
