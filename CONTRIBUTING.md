@@ -52,9 +52,14 @@ cargo install cargo-deny cargo-machete --locked
 
 ### Building the Project
 
-These commands mirror the CI checks:
+These commands mirror the CI checks. The docs page's UI features, `scalar`,
+`swagger` and `redoc`, exclude one another, so builds with every feature need
+the `twite_any_ui` cfg, as CI sets it:
 
 ```bash
+# Builds with every feature
+export RUSTFLAGS="--cfg twite_any_ui" RUSTDOCFLAGS="--cfg twite_any_ui"
+
 # Build the project with all features
 cargo build --all-features
 
@@ -96,9 +101,10 @@ cargo publish --workspace --dry-run
 
 3. Add tests for any new functionality
 
-4. Ensure all tests pass:
+4. Ensure all tests pass, with the `twite_any_ui` cfg as above:
    ```bash
-   cargo test --workspace --all-features
+   RUSTFLAGS="--cfg twite_any_ui" RUSTDOCFLAGS="--cfg twite_any_ui" \
+     cargo test --workspace --all-features
    ```
 
 5. Update documentation if needed
@@ -111,7 +117,8 @@ cargo publish --workspace --dry-run
 - Test with both default and all features enabled:
   ```bash
   cargo test --workspace
-  cargo test --workspace --all-features
+  RUSTFLAGS="--cfg twite_any_ui" RUSTDOCFLAGS="--cfg twite_any_ui" \
+    cargo test --workspace --all-features
   cargo test --workspace --no-default-features
   ```
 
@@ -156,7 +163,8 @@ book stays in `book/book`.
 
 The book's examples are doctests of the `twite` crate: `crates/twite/src/lib.rs`
 includes each chapter in a `#[cfg(doctest)]` module, so
-`cargo test --workspace --all-features` compiles and runs them. A new chapter
+`cargo test --workspace --all-features`, with the `twite_any_ui` cfg, compiles
+and runs them. A new chapter
 must be added to that module as well as to `book/src/SUMMARY.md`. Mark examples
 that start a server or download a model `no_run`, and hide boilerplate with
 `# ` lines, which both rustdoc and mdBook hide.

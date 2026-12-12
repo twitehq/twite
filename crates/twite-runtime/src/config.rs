@@ -1,8 +1,9 @@
 //! Configuration: the sections the runtime reads, and loading them.
 //!
 //! `[server]`, `[routes]` and `[batch]` are applied with
-//! [`Router::config`](crate::Router::config), and `[tasks]` is read by
-//! [`Tasks::from_config`](crate::task::Tasks::from_config).
+//! [`Router::config`](crate::Router::config), which also gives the
+//! [models](crate::model) their `[models.<name>]` sections, and `[tasks]` is
+//! read by [`Tasks::from_config`](crate::task::Tasks::from_config).
 //!
 //! ```toml
 //! [server]
@@ -28,6 +29,9 @@
 //!
 //! [routes."/embed".batch]      # one batch endpoint, over `[batch]`
 //! max_latency = "50ms"
+//!
+//! [models.embedder]            # a model's own settings
+//! weights = "embedder.safetensors"
 //! ```
 //!
 //! Settings in the configuration override the ones in code, so a deployment
@@ -40,9 +44,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 pub use twite_config::{
-    CONFIG_FILE_VAR, Config, ConfigError, DEFAULT_CONFIG_FILE, duration, optional_duration,
-    optional_size, size,
+    CONFIG_FILE_VAR, Config, ConfigError, DEFAULT_CONFIG_FILE, LoadedConfig, duration,
+    optional_duration, optional_size, size,
 };
+#[cfg(feature = "macros")]
+#[cfg_attr(docsrs, doc(cfg(feature = "macros")))]
+pub use twite_macros::Config;
 
 use crate::endpoint::MIB;
 
@@ -69,6 +76,10 @@ pub struct ServerConfig {
     /// [`DEFAULT_MAX_BODY_SIZE`](Self::DEFAULT_MAX_BODY_SIZE).
     #[serde(with = "twite_config::optional_size")]
     pub max_body_size: Option<usize>,
+}
+
+impl Config for ServerConfig {
+    const SECTION: &str = "server";
 }
 
 impl ServerConfig {
@@ -118,6 +129,10 @@ pub struct BatchConfig {
     /// How many warm-up batches a schedule set by `max_latency` or
     /// `max_wait` runs. Alone, it changes nothing.
     pub warm_up: Option<usize>,
+}
+
+impl Config for BatchConfig {
+    const SECTION: &str = "batch";
 }
 
 impl BatchConfig {
@@ -180,6 +195,10 @@ pub struct TasksConfig {
     pub sensitive_headers: Vec<String>,
 }
 
+impl Config for TasksConfig {
+    const SECTION: &str = "tasks";
+}
+
 impl TasksConfig {
     /// The largest response a task keeps unless set: 64 MiB.
     pub const DEFAULT_MAX_RESULT_SIZE: usize = 64 * MIB;
@@ -226,11 +245,11 @@ pub(crate) struct RouterConfig {
 impl RouterConfig {
     /// Reads the sections, and checks the settings no single key can check
     /// alone.
-    pub(crate) fn read(config: &Config) -> Result<Self, ConfigError> {
+    pub(crate) fn read(config: &LoadedConfig) -> Result<Self, ConfigError> {
         let read = Self {
-            server: config.section("server")?,
+            server: config.get()?,
             routes: config.section("routes")?,
-            batch: config.section("batch")?,
+            batch: config.get()?,
         };
         let defaults = std::iter::once(("batch".to_owned(), read.batch.clone()));
         let routes = read
@@ -280,12 +299,12 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::time::Duration;
 
-    use super::{BatchConfig, Config, RouterConfig};
+    use super::{BatchConfig, LoadedConfig, RouterConfig};
 
     const MS: Duration = Duration::from_millis(1);
 
     fn read(toml: &str) -> RouterConfig {
-        RouterConfig::read(&Config::from_toml(toml).unwrap()).unwrap()
+        RouterConfig::read(&LoadedConfig::from_toml(toml).unwrap()).unwrap()
     }
 
     #[test]
@@ -340,7 +359,7 @@ mod tests {
     #[test]
     fn mistakes_are_errors() {
         let error = |toml: &str| {
-            RouterConfig::read(&Config::from_toml(toml).unwrap())
+            RouterConfig::read(&LoadedConfig::from_toml(toml).unwrap())
                 .unwrap_err()
                 .to_string()
         };
@@ -351,5 +370,19 @@ mod tests {
         assert!(zero.contains("nonzero") || zero.contains("zero"), "{zero}");
         let unknown = error("[server]\ntimeuot = \"1s\"");
         assert!(unknown.contains("timeuot"), "{unknown}");
+    }
+
+    #[test]
+    #[cfg(feature = "macros")]
+    fn the_derive_names_generic_settings_sections() {
+        #[derive(Debug, PartialEq, serde::Deserialize, super::Config)]
+        #[config(crate = "crate")]
+        struct CacheConfig<T> {
+            value: T,
+        }
+
+        let config = LoadedConfig::from_toml("[cache]\nvalue = 3").unwrap();
+        let cache: CacheConfig<u32> = config.get().unwrap();
+        assert_eq!(cache, CacheConfig { value: 3 });
     }
 }

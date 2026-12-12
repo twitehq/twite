@@ -14,12 +14,14 @@
 [docs-url]: http://docs.rs/twite-macros
 
 Procedural macros for Twite: `#[derive(FromMultipart)]`, which reads a
-struct from a `multipart/form-data` request.
+struct from a `multipart/form-data` request, and `#[derive(Config)]`, which
+names a struct's section of the configuration.
 
 ## Installation
 
 This crate is not used directly. The `macros` feature of `twite`, on by
-default, re-exports its macros as `twite::extract::multipart::FromMultipart`:
+default, re-exports its macros as `twite::extract::multipart::FromMultipart` and
+`twite::config::Config`:
 
 ```toml
 [dependencies]

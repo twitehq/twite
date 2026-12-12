@@ -1,16 +1,15 @@
 //! [`batch`] and [`batch_blocking`]: batch functions as endpoints.
 
-use std::any::{Any, TypeId};
+use std::any::TypeId;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use axum::extract::{FromRef, FromRequest, MatchedPath, Request, State};
-use axum::handler::Handler;
-use axum::response::{IntoResponse, Response};
+use axum::extract::{FromRef, MatchedPath, Request};
+use axum::response::Response;
 use axum::routing::post;
 use tower::{Layer as _, Service as _};
 use twite_core::Error;
@@ -22,7 +21,11 @@ use super::output::BatchOutput;
 use super::schedule::{Adaptive, Fixed, Schedule, ScheduleExt as _, WarmUp};
 use crate::config::RouterConfig;
 use crate::endpoint::{Endpoint, EndpointRoutes, IntoEndpoint};
-use crate::extract::{Model, ModelHandle};
+use crate::extract::{FromRequest, Model, State};
+use crate::model::{Load, Registry, WeakRegistry};
+use crate::openapi::{self};
+use crate::response::IntoResponse;
+use crate::sealed::Spec;
 
 /// Turns a batch function into an endpoint that takes one request at a time.
 ///
@@ -36,10 +39,9 @@ use crate::extract::{Model, ModelHandle};
 /// use std::sync::Arc;
 /// use std::time::Duration;
 ///
-/// use axum::Json;
-/// use axum::extract::State;
 /// use twite_runtime::Router;
 /// use twite_runtime::batch::{Batch, Fixed, batch};
+/// use twite_runtime::extract::{Json, State};
 ///
 /// struct Model;
 ///
@@ -75,8 +77,9 @@ use crate::extract::{Model, ModelHandle};
 /// documentation](super#errors)).
 ///
 /// The batcher starts on the endpoint's first request and is shared by its
-/// clones, so a route has one batcher; to share one between routes, register
-/// the same `batch(..)` value on both.
+/// clones in an application, so a route has one batcher; to share one
+/// between routes, register the same `batch(..)` value on both. The
+/// application owns it: dropping the application stops it.
 pub fn batch<F, T>(function: F) -> Endpoint<Batched<F, T>> {
     Endpoint::new(Batched {
         function,
@@ -107,8 +110,10 @@ pub struct Batched<F, T> {
     /// Whether the code set a schedule other than [`Adaptive`] or [`Fixed`],
     /// which the configuration then leaves alone.
     custom_schedule: bool,
-    /// The batcher, a `Batcher<F::Input, F::Output>`, once started.
-    batcher: Arc<OnceLock<Box<dyn Any + Send + Sync>>>,
+    /// What its clones share: the key of its batcher in an application,
+    /// which owns its batchers, one per endpoint, as clones of an endpoint
+    /// can serve in several, with their own state and models.
+    batcher: Arc<()>,
     marker: PhantomData<fn() -> T>,
 }
 
@@ -171,11 +176,13 @@ impl<F, T> Batched<F, T> {
         }
     }
 
-    /// The handler's batcher, started with `state` on first use, named after
-    /// the route of that first request, and configured for that route.
+    /// The handler's batcher in the application of `registry`, which owns
+    /// it, started with `state` on its first use there, named after the route
+    /// of that first request, and configured for that route.
     fn batcher<S>(
         &self,
         state: &S,
+        registry: &Registry,
         route: &str,
         config: Option<&RouterConfig>,
     ) -> Batcher<F::Input, F::Output>
@@ -183,15 +190,13 @@ impl<F, T> Batched<F, T> {
         F: BatchFn<T, S>,
         S: Clone + Send + Sync + 'static,
     {
-        self.batcher
-            .get_or_init(|| {
-                let layer = self.configure(self.layer.cast().name(route), route, config);
-                let batcher = self.function.clone().into_batcher(state.clone(), layer);
-                Box::new(batcher)
-            })
-            .downcast_ref::<Batcher<F::Input, F::Output>>()
-            .expect("a handler's batcher has the handler's input and output types")
-            .clone()
+        let endpoint = Arc::as_ptr(&self.batcher) as usize;
+        registry.batcher(endpoint, || {
+            let layer = self.configure(self.layer.cast().name(route), route, config);
+            self.function
+                .clone()
+                .into_batcher(state.clone(), registry.downgrade(), layer)
+        })
     }
 
     /// Applies the configuration for `route` over the settings from code;
@@ -244,7 +249,6 @@ impl<F, T> fmt::Debug for Batched<F, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Batched")
             .field("layer", &self.layer)
-            .field("started", &self.batcher.get().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -254,6 +258,8 @@ impl<F, T> fmt::Debug for Batched<F, T> {
 #[derive(Debug)]
 pub struct BatchEndpoint<M, T>(PhantomData<fn() -> (M, T)>);
 
+/// A batch endpoint is documented as one item's request and response: each
+/// request is one item.
 impl<F, T, S, M> IntoEndpoint<BatchEndpoint<M, T>, S> for Batched<F, T>
 where
     F: BatchFn<T, S>,
@@ -263,9 +269,27 @@ where
     T: 'static,
     M: 'static,
 {
-    fn into_routes(self, _: &str) -> EndpointRoutes<S> {
-        EndpointRoutes::handler(post(BatchHandler(self)))
+    fn into_routes(self, path: &str) -> EndpointRoutes<S> {
+        EndpointRoutes::handler(post(BatchHandler(self)), path, describe::<F, T, S, M>)
     }
+}
+
+/// A batch endpoint's spec: one item's request and reply, the error of a
+/// batch failing as a whole, which answers every request of the batch, and
+/// the models the function uses.
+fn describe<F, T, S, M>(spec: &mut Spec<'_>)
+where
+    F: BatchFn<T, S>,
+    F::Input: FromRequest<S, M>,
+    F::Output: IntoResponse,
+{
+    F::Output::describe(spec);
+    F::Input::describe(spec);
+    F::describe(spec);
+    spec.document(|ctx, operation| {
+        let error = openapi::error_response(ctx, "The batch failed, with this error.");
+        openapi::merge_response(operation, None, error);
+    });
 }
 
 /// A batch endpoint as an axum handler.
@@ -277,7 +301,7 @@ impl<F: Clone, T> Clone for BatchHandler<F, T> {
     }
 }
 
-impl<F, T, S, M> Handler<(M, T), S> for BatchHandler<F, T>
+impl<F, T, S, M> axum::handler::Handler<(M, T), S> for BatchHandler<F, T>
 where
     F: BatchFn<T, S>,
     F::Input: FromRequest<S, M>,
@@ -294,14 +318,18 @@ where
             let extensions = request.extensions();
             let route = crate::telemetry::route(extensions.get::<MatchedPath>());
             let config = extensions.get::<Arc<RouterConfig>>().map(AsRef::as_ref);
-            let mut batcher = self.0.batcher(&state, route, config);
+            let Some(registry) = extensions.get::<Registry>() else {
+                let error = Error::internal("the application's registry is not set up");
+                return axum::response::IntoResponse::into_response(error);
+            };
+            let mut batcher = self.0.batcher(&state, registry, route, config);
             let input = match F::Input::from_request(request, &state).await {
                 Ok(input) => input,
-                Err(rejection) => return rejection.into_response(),
+                Err(rejection) => return axum::response::IntoResponse::into_response(rejection),
             };
             match batcher.call(input).await {
                 Ok(output) => output.into_response(),
-                Err(error) => error.into_response(),
+                Err(error) => axum::response::IntoResponse::into_response(error),
             }
         })
     }
@@ -320,12 +348,21 @@ pub trait BatchFn<T, S>: Clone + Send + Sync + 'static {
     /// The response for each request.
     type Output: Send + 'static;
 
-    /// Starts a batcher that runs this function with `state`.
+    /// Starts a batcher that runs this function with `state` and the
+    /// application's `registry`.
+    #[doc(hidden)]
     fn into_batcher(
         self,
         state: S,
+        registry: WeakRegistry,
         layer: BatchLayer<Self::Input, Self::Output>,
     ) -> Batcher<Self::Input, Self::Output>;
+
+    /// Adds the models it uses to the endpoint's spec.
+    #[doc(hidden)]
+    fn describe(spec: &mut Spec<'_>) {
+        let _ = spec;
+    }
 }
 
 impl<F, Fut, R, In, S> BatchFn<(Batch<In>,), S> for F
@@ -339,7 +376,12 @@ where
     type Input = In;
     type Output = R::Item;
 
-    fn into_batcher(self, _: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+    fn into_batcher(
+        self,
+        _: S,
+        _: WeakRegistry,
+        layer: BatchLayer<In, R::Item>,
+    ) -> Batcher<In, R::Item> {
         layer.layer(tower::service_fn(move |inputs: Vec<In>| {
             let function = self.clone();
             async move { Ok::<_, Infallible>(function(Batch(inputs)).await) }
@@ -360,7 +402,12 @@ where
     type Input = In;
     type Output = R::Item;
 
-    fn into_batcher(self, state: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+    fn into_batcher(
+        self,
+        state: S,
+        _: WeakRegistry,
+        layer: BatchLayer<In, R::Item>,
+    ) -> Batcher<In, R::Item> {
         layer.layer(tower::service_fn(move |inputs: Vec<In>| {
             let function = self.clone();
             let shared = State(St::from_ref(&state));
@@ -379,7 +426,12 @@ where
     type Input = In;
     type Output = R::Item;
 
-    fn into_batcher(self, _: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+    fn into_batcher(
+        self,
+        _: S,
+        _: WeakRegistry,
+        layer: BatchLayer<In, R::Item>,
+    ) -> Batcher<In, R::Item> {
         let function = self.0;
         layer.layer(blocking(move |inputs: Vec<In>| function(Batch(inputs))))
     }
@@ -397,7 +449,12 @@ where
     type Input = In;
     type Output = R::Item;
 
-    fn into_batcher(self, state: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+    fn into_batcher(
+        self,
+        state: S,
+        _: WeakRegistry,
+        layer: BatchLayer<In, R::Item>,
+    ) -> Batcher<In, R::Item> {
         let function = self.0;
         layer.layer(blocking(move |inputs: Vec<In>| {
             function(State(St::from_ref(&state)), Batch(inputs))
@@ -412,21 +469,28 @@ where
     R: BatchOutput + Send + 'static,
     R::Item: Send + 'static,
     In: Send + 'static,
-    M: Send + Sync + 'static,
-    ModelHandle<M>: FromRef<S>,
+    M: Load,
     S: Send + Sync + 'static,
 {
     type Input = In;
     type Output = R::Item;
 
-    fn into_batcher(self, state: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
-        let handle = ModelHandle::<M>::from_ref(&state);
+    fn into_batcher(
+        self,
+        _: S,
+        registry: WeakRegistry,
+        layer: BatchLayer<In, R::Item>,
+    ) -> Batcher<In, R::Item> {
         layer.layer(tower::service_fn(move |inputs: Vec<In>| {
             let function = self.clone();
             // A model still loading fails the whole batch.
-            let model = Model::from_handle(&handle);
+            let model = Model::<M>::from_registry(registry.upgrade().as_ref());
             async move { Ok::<_, Error>(function(model?, Batch(inputs)).await) }
         }))
+    }
+
+    fn describe(spec: &mut Spec<'_>) {
+        spec.uses::<M>();
     }
 }
 
@@ -436,19 +500,27 @@ where
     R: BatchOutput + Send + 'static,
     R::Item: Send + 'static,
     In: Send + 'static,
-    M: Send + Sync + 'static,
-    ModelHandle<M>: FromRef<S>,
+    M: Load,
     S: Send + Sync + 'static,
 {
     type Input = In;
     type Output = R::Item;
 
-    fn into_batcher(self, state: S, layer: BatchLayer<In, R::Item>) -> Batcher<In, R::Item> {
+    fn into_batcher(
+        self,
+        _: S,
+        registry: WeakRegistry,
+        layer: BatchLayer<In, R::Item>,
+    ) -> Batcher<In, R::Item> {
         let function = self.0;
-        let handle = ModelHandle::<M>::from_ref(&state);
         layer.layer(blocking(move |inputs: Vec<In>| {
-            Model::from_handle(&handle).map(|model| function(model, Batch(inputs)))
+            Model::<M>::from_registry(registry.upgrade().as_ref())
+                .map(|model| function(model, Batch(inputs)))
         }))
+    }
+
+    fn describe(spec: &mut Spec<'_>) {
+        spec.uses::<M>();
     }
 }
 
@@ -456,16 +528,16 @@ where
 mod tests {
     use std::sync::Arc;
 
-    use axum::Json;
-    use axum::extract::{Request, State};
+    use axum::extract::Request;
     use axum::http::{Method, StatusCode};
     use serde_json::Value;
     use twite_core::{Error, Result};
 
     use crate::batch::test_support::{FullOnly, MS, Sizes};
     use crate::batch::{Batch, Fixed, batch, batch_blocking};
-    use crate::config::Config;
+    use crate::config::LoadedConfig;
     use crate::endpoint::IntoEndpoint;
+    use crate::extract::{Json, State};
     use crate::{Router, testing};
 
     /// Doubles each request's number, recording the size of every batch.
@@ -624,9 +696,21 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn batch_functions_take_a_model() {
-        use crate::extract::{MODEL_LOADING, Model, ModelHandle};
+        use crate::extract::Model;
+        use crate::model::{Load, MODEL_LOADING};
 
         struct Factor(u32);
+
+        crate::testing::model_settings!(FactorConfig = "factor");
+
+        impl Load for Factor {
+            type Config = FactorConfig;
+
+            async fn load(_: FactorConfig) -> Result<Self, Error> {
+                tokio::time::sleep(MS * 100).await;
+                Ok(Self(3))
+            }
+        }
 
         async fn scale(factor: Model<Factor>, Batch(inputs): Batch<Json<u32>>) -> Batch<Json<u32>> {
             inputs
@@ -634,17 +718,16 @@ mod tests {
                 .map(|Json(n)| Json(n * factor.0))
                 .collect()
         }
-        let handle = ModelHandle::pending();
         let app: axum::Router = Router::new()
             .route("/scale", batch(scale).schedule(Fixed::new(MS * 10)))
-            .with_state(handle.clone())
+            .model::<Factor>()
             .into();
 
         let reply = testing::post(&app, "/scale", "2").await;
         assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(reply.body["code"], MODEL_LOADING);
 
-        handle.set(Factor(3)).ok().unwrap();
+        tokio::time::sleep(MS * 200).await;
         let responses = send_all(
             &app,
             vec![post_json("/scale", "2"), post_json("/scale", "5")],
@@ -657,6 +740,157 @@ mod tests {
                 (StatusCode::OK, Value::from(15))
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clones_of_one_endpoint_use_their_own_applications_models() {
+        use serde::Deserialize;
+        use twite_config::{Config, LoadedConfig};
+
+        use crate::extract::Model;
+        use crate::model::{Load, ModelConfig};
+
+        struct Factor(u32);
+
+        #[derive(Clone, Default, Deserialize)]
+        struct FactorConfig {
+            factor: u32,
+        }
+
+        impl Config for FactorConfig {
+            const SECTION: &str = "models.factor";
+        }
+
+        impl ModelConfig for FactorConfig {
+            const NAME: &str = "factor";
+        }
+
+        impl Load for Factor {
+            type Config = FactorConfig;
+
+            async fn load(config: FactorConfig) -> Result<Self, Error> {
+                tokio::task::yield_now().await;
+                Ok(Self(config.factor))
+            }
+        }
+
+        async fn scale(factor: Model<Factor>, Batch(inputs): Batch<Json<u32>>) -> Batch<Json<u32>> {
+            inputs
+                .into_iter()
+                .map(|Json(n)| Json(n * factor.0))
+                .collect()
+        }
+
+        let endpoint = batch(scale).schedule(Fixed::new(MS * 10));
+        let app = |factor: u32| -> axum::Router {
+            let config = LoadedConfig::from_toml(&format!("[models.factor]\nfactor = {factor}"));
+            Router::new()
+                .route("/scale", endpoint.clone())
+                .model::<Factor>()
+                .config(&config.unwrap())
+                .unwrap()
+                .into()
+        };
+        let (three, seven) = (app(3), app(7));
+        tokio::time::sleep(MS).await;
+
+        assert_eq!(testing::post(&three, "/scale", "2").await.body, 6);
+        assert_eq!(testing::post(&seven, "/scale", "2").await.body, 14);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_application_frees_its_batchers_and_models() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::extract::Model;
+        use crate::model::Load;
+
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+
+        struct Factor;
+
+        impl Drop for Factor {
+            fn drop(&mut self) {
+                FREED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        crate::testing::model_settings!(FactorConfig = "factor");
+
+        impl Load for Factor {
+            type Config = FactorConfig;
+
+            async fn load(_: FactorConfig) -> Result<Self, Error> {
+                tokio::task::yield_now().await;
+                Ok(Self)
+            }
+        }
+
+        async fn scale(_: Model<Factor>, Batch(inputs): Batch<Json<u32>>) -> Batch<Json<u32>> {
+            inputs.into_iter().collect()
+        }
+
+        // An endpoint kept past the application, as a template.
+        let endpoint = batch(scale).schedule(Fixed::new(MS * 10));
+        let app: axum::Router = Router::new()
+            .route("/scale", endpoint.clone())
+            .model::<Factor>()
+            .into();
+        tokio::time::sleep(MS).await;
+        assert_eq!(testing::post(&app, "/scale", "2").await.body, 2);
+
+        drop(app);
+        tokio::time::sleep(MS * 100).await;
+        assert_eq!(FREED.load(Ordering::SeqCst), 1, "the model is freed");
+        drop(endpoint);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn state_holding_the_models_does_not_keep_the_application() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::model::{Load, Models};
+
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+
+        struct Kept;
+
+        impl Drop for Kept {
+            fn drop(&mut self) {
+                FREED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        crate::testing::model_settings!(KeptConfig = "kept");
+
+        impl Load for Kept {
+            type Config = KeptConfig;
+
+            async fn load(_: KeptConfig) -> Result<Self, Error> {
+                tokio::task::yield_now().await;
+                Ok(Self)
+            }
+        }
+
+        // The batcher keeps the state, which holds the models.
+        async fn echo(
+            State(_): State<Models>,
+            Batch(inputs): Batch<Json<u32>>,
+        ) -> Batch<Json<u32>> {
+            inputs.into_iter().collect()
+        }
+
+        let router = Router::new()
+            .route("/echo", batch(echo).schedule(Fixed::new(MS * 10)))
+            .model::<Kept>();
+        let models = router.models();
+        let app: axum::Router = router.with_state(models).into();
+        tokio::time::sleep(MS).await;
+        assert_eq!(testing::post(&app, "/echo", "2").await.body, 2);
+
+        drop(app);
+        tokio::time::sleep(MS * 100).await;
+        assert_eq!(FREED.load(Ordering::SeqCst), 1, "the model is freed");
     }
 
     #[tokio::test(start_paused = true)]
@@ -701,7 +935,7 @@ mod tests {
             Router::new()
                 .route("/b", endpoint)
                 .with_state(Arc::clone(&sizes))
-                .config(&Config::from_toml(config).unwrap())
+                .config(&LoadedConfig::from_toml(config).unwrap())
                 .unwrap(),
         );
 

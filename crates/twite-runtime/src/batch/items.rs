@@ -9,8 +9,8 @@ use std::ops::{Deref, DerefMut};
 /// `Batch<Out>`, where `Out` is each request's response:
 ///
 /// ```
-/// use axum::Json;
 /// use twite_runtime::batch::Batch;
+/// use twite_runtime::extract::Json;
 ///
 /// async fn lengths(Batch(texts): Batch<Json<String>>) -> Batch<Json<usize>> {
 ///     texts

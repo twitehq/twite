@@ -2,18 +2,22 @@
 
 use std::convert::Infallible;
 use std::fmt;
+use std::marker::PhantomData;
 
 use axum::body::{Body, Bytes};
 use axum::http::HeaderValue;
 use axum::http::header::CONTENT_TYPE;
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse as _, Response};
 use futures_util::stream::{Stream, StreamExt};
+use schemars::JsonSchema;
 use serde::Serialize;
 use twite_core::{Error, Result};
 
-use super::{Frame, Frames, Piece};
+use super::{Frame, Frames, IntoResponse, Piece};
+use crate::openapi;
+use crate::sealed::{Sealed, Spec};
 
-/// A newline-delimited JSON response: one JSON value per item.
+/// A newline-delimited JSON response: one JSON value per item of type `T`.
 ///
 /// It is sent as `application/x-ndjson`, one value per line. See the [module
 /// documentation](super).
@@ -21,30 +25,59 @@ use super::{Frame, Frames, Piece};
 /// An error after the first item is a last line `{"error": …}` with the
 /// error, so items should not be objects with a top-level `error` key.
 #[must_use]
-pub struct Ndjson {
+pub struct Ndjson<T> {
     frames: Frames,
+    items: PhantomData<fn() -> T>,
 }
 
-impl Ndjson {
+impl<T: Serialize> Ndjson<T> {
     /// A stream of lines, each item as JSON.
     ///
     /// # Errors
     ///
     /// The stream's first item, if it is an error, or does not serialize.
-    pub async fn new<S, T, E>(stream: S) -> Result<Self>
+    pub async fn new<S, E>(stream: S) -> Result<Self>
     where
         S: Stream<Item = Result<T, E>> + Send + 'static,
-        T: Serialize,
         E: Into<Error>,
     {
         Ok(Self {
             frames: Frames::start(stream.map(|item| Frame::json(&item.map_err(Into::into)?)))
                 .await?,
+            items: PhantomData,
         })
     }
 }
 
-impl IntoResponse for Ndjson {
+impl<T> Sealed for Ndjson<T> {}
+
+impl<T: JsonSchema> IntoResponse for Ndjson<T> {
+    fn describe(spec: &mut Spec<'_>) {
+        spec.document(|ctx, operation| {
+            // A failure after the first item ends the stream with an error
+            // line.
+            let item = ctx.schema.subschema_for::<T>().to_value();
+            let error = ctx.schema.subschema_for::<Error>().to_value();
+            let line = schemars::json_schema!({
+                "anyOf": [
+                    item,
+                    {
+                        "type": "object",
+                        "properties": {"error": error},
+                        "required": ["error"],
+                    },
+                ],
+            });
+            let response = openapi::content_response(
+                line,
+                "application/x-ndjson",
+                "Newline-delimited JSON, one item per line; a failure after the first \
+                 item ends the stream with an `{\"error\": …}` line.",
+            );
+            openapi::set_ok(operation, response);
+        });
+    }
+
     fn into_response(self) -> Response {
         let lines = self.frames.into_stream().filter_map(|piece| {
             let line = match piece {
@@ -66,7 +99,7 @@ impl IntoResponse for Ndjson {
     }
 }
 
-impl fmt::Debug for Ndjson {
+impl<T> fmt::Debug for Ndjson<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ndjson").finish_non_exhaustive()
     }

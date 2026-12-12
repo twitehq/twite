@@ -14,15 +14,15 @@ mod book {
 pub use twite_core::{Error, ErrorKind, Result};
 #[doc(inline)]
 pub use twite_runtime::{
-    Router, Serve, batch, config, endpoint, extract, handler, middleware, response, serve,
-    shutdown_signal, task, telemetry,
+    Router, Serve, batch, config, endpoint, extract, handler, middleware, model, openapi, response,
+    serve, shutdown_signal, task, telemetry,
 };
 
 pub mod health {
     //! Health probes for liveness and readiness, and the [`Check`]s they watch.
     //!
-    //! [`Probes`] serves [`LIVEZ`] and [`READYZ`] over checks such as model
-    //! handles, or ones made with [`from_fn`].
+    //! [`Probes`] serves [`LIVEZ`] and [`READYZ`] over the application's
+    //! models, and checks such as ones made with [`from_fn`].
 
     #[doc(inline)]
     pub use twite_core::check::{Check, CheckStatus, FromFn, from_fn};

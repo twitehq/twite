@@ -40,14 +40,14 @@ pub trait TaskStore: Send + Sync + 'static {
     fn get(&self, id: Uuid, bodies: bool) -> StoreFuture<'_, Option<TaskRecord>>;
 
     /// Applies `update` to the task if its status is one of `from`, and
-    /// returns its status before and its record after, without bodies.
-    /// Returns `None` if there is no such task or its status is another.
+    /// returns what it [`Updated`]. Returns `None` if there is no such task
+    /// or its status is another.
     fn update(
         &self,
         id: Uuid,
         from: &'static [TaskStatus],
         update: TaskUpdate,
-    ) -> StoreFuture<'_, Option<(TaskStatus, TaskRecord)>>;
+    ) -> StoreFuture<'_, Option<Updated>>;
 
     /// Removes a task, returning its record without bodies, or `None` if
     /// there is no such task.
@@ -77,7 +77,7 @@ impl<T: TaskStore + ?Sized> TaskStore for std::sync::Arc<T> {
         id: Uuid,
         from: &'static [TaskStatus],
         update: TaskUpdate,
-    ) -> StoreFuture<'_, Option<(TaskStatus, TaskRecord)>> {
+    ) -> StoreFuture<'_, Option<Updated>> {
         (**self).update(id, from, update)
     }
 
@@ -101,6 +101,17 @@ pub enum Inserted {
     New,
     /// A task with the same idempotency key exists: the task was not added.
     Existing(Box<TaskRecord>),
+}
+
+/// What [`TaskStore::update`] did to a task.
+///
+/// Its status before, and its record after, without bodies.
+#[derive(Debug, Clone)]
+pub struct Updated {
+    /// The task's status before the update.
+    pub previous: TaskStatus,
+    /// The task's record after the update, without its request and result.
+    pub record: TaskRecord,
 }
 
 /// A task as a [`TaskStore`] keeps it: its status, request and result.
@@ -432,22 +443,23 @@ pub mod conformance {
             .await
             .unwrap();
         assert!(wrong.is_none());
-        let (before, after) = store
+        let started = store
             .update(first.id, &[TaskStatus::Pending], start)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            (before, after.status),
+            (started.previous, started.record.status),
             (TaskStatus::Pending, TaskStatus::Running)
         );
         assert_eq!(store.unfinished().await.unwrap().len(), 2);
 
-        let (_, done) = store
+        let done = store
             .update(first.id, &[TaskStatus::Running], finish(5))
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .record;
         assert_eq!(
             (done.status, done.started_at, done.finished_at),
             (TaskStatus::Completed, Some(at(1)), Some(at(5)))

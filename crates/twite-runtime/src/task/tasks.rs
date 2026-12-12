@@ -31,7 +31,7 @@ use super::store::{
     TaskUpdate,
 };
 use super::{Resume, Resumed};
-use crate::config::{Config, ConfigError, TasksConfig};
+use crate::config::{ConfigError, LoadedConfig, TasksConfig};
 use crate::{endpoint, telemetry};
 
 const PENDING: &[TaskStatus] = &[TaskStatus::Pending];
@@ -192,8 +192,8 @@ impl Tasks {
     ///
     /// If the section is invalid, such as a sensitive header with an invalid
     /// name.
-    pub fn from_config(config: &Config) -> std::result::Result<Self, ConfigError> {
-        let config: TasksConfig = config.section("tasks")?;
+    pub fn from_config(config: &LoadedConfig) -> std::result::Result<Self, ConfigError> {
+        let config: TasksConfig = config.get()?;
         let headers = config
             .sensitive_headers
             .iter()
@@ -537,7 +537,7 @@ impl Tasks {
         };
         let start = TaskUpdate::start(self.now());
         match self.backend().update(id, PENDING, start).await {
-            Ok(Some((before, after))) => self.transitioned(before, &after),
+            Ok(Some(started)) => self.transitioned(started.previous, &started.record),
             // Cancelled meanwhile.
             Ok(None) => return,
             Err(error) => {
@@ -597,14 +597,14 @@ impl Tasks {
     /// Cancels an unfinished task; `None` if it has finished.
     async fn cancel_record(&self, id: Uuid) -> Result<Option<TaskInfo>> {
         let update = TaskUpdate::cancel(self.now());
-        let Some((before, after)) = self.backend().update(id, UNFINISHED, update).await? else {
+        let Some(cancelled) = self.backend().update(id, UNFINISHED, update).await? else {
             return Ok(None);
         };
         if let Some(handle) = self.handles().remove(&id) {
             handle.abort();
         }
-        self.transitioned(before, &after);
-        Ok(Some(after.info()))
+        self.transitioned(cancelled.previous, &cancelled.record);
+        Ok(Some(cancelled.record.info()))
     }
 
     /// Ends a task with a response, if its status is one of `from`: failed
@@ -612,7 +612,7 @@ impl Tasks {
     async fn finish(&self, id: Uuid, from: &'static [TaskStatus], result: StoredResponse) {
         let update = TaskUpdate::finish(self.now(), result);
         match self.backend().update(id, from, update).await {
-            Ok(Some((before, after))) => self.transitioned(before, &after),
+            Ok(Some(finished)) => self.transitioned(finished.previous, &finished.record),
             Ok(None) => {}
             Err(error) => {
                 tracing::error!(task = %id, error = &error as &dyn std::error::Error, "cannot store a task's result");
@@ -742,10 +742,10 @@ impl fmt::Debug for Tasks {
     }
 }
 
-/// The [`Tasks`] of the server, from the request's extensions.
-impl<S: Send + Sync> FromRequestParts<S> for Tasks {
-    type Rejection = Error;
+impl crate::sealed::Sealed for Tasks {}
 
+/// The [`Tasks`] of the server, from the request's extensions.
+impl<S: Send + Sync> crate::extract::FromRequestParts<S> for Tasks {
     fn from_request_parts(parts: &mut Parts, _: &S) -> impl Future<Output = Result<Self>> + Send {
         std::future::ready(
             parts
@@ -754,6 +754,18 @@ impl<S: Send + Sync> FromRequestParts<S> for Tasks {
                 .cloned()
                 .ok_or_else(not_set_up),
         )
+    }
+}
+
+/// For the task routes, which are axum routes.
+impl<S: Send + Sync> FromRequestParts<S> for Tasks {
+    type Rejection = Error;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        state: &S,
+    ) -> impl Future<Output = Result<Self>> + Send {
+        <Self as crate::extract::FromRequestParts<S>>::from_request_parts(parts, state)
     }
 }
 

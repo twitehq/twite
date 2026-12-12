@@ -14,18 +14,21 @@
 //! ```
 //! use std::time::Duration;
 //!
-//! use axum::body::Bytes;
 //! use twite_runtime::Router;
 //! use twite_runtime::batch::{Batch, batch};
 //! use twite_runtime::endpoint::{EndpointExt as _, MIB};
+//! use twite_runtime::extract::{Binary, Text};
 //! use twite_runtime::task::task;
 //!
-//! async fn transcribe(audio: Bytes) -> String {
-//!     audio.len().to_string()
+//! async fn transcribe(audio: Binary) -> Text {
+//!     Text(audio.body().len().to_string())
 //! }
 //!
-//! async fn lengths(Batch(texts): Batch<String>) -> Batch<String> {
-//!     texts.iter().map(|text| text.len().to_string()).collect()
+//! async fn lengths(Batch(texts): Batch<Text>) -> Batch<Text> {
+//!     texts
+//!         .iter()
+//!         .map(|text| Text(text.as_str().len().to_string()))
+//!         .collect()
 //! }
 //!
 //! let app: Router = Router::new()
@@ -66,7 +69,6 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::time::Duration;
 
-use axum::handler::Handler;
 use axum::routing::{MethodRouter, post};
 
 pub(crate) use self::limits::{
@@ -74,6 +76,10 @@ pub(crate) use self::limits::{
     is_too_large,
 };
 pub use self::limits::{GIB, KIB, Limits, MIB};
+use crate::handler::{AxumHandler, Handler};
+use crate::model::ModelId;
+use crate::openapi::Documented;
+use crate::sealed::Spec;
 
 /// An endpoint with settings: a [`batch`](crate::batch::batch), a
 /// [`task`](crate::task::task), or a limited handler.
@@ -89,22 +95,54 @@ pub use self::limits::{GIB, KIB, Limits, MIB};
 pub struct Endpoint<K> {
     pub(crate) kind: K,
     limits: Limits,
+    text: Text,
+}
+
+/// The text of an endpoint's operation in the OpenAPI document.
+#[derive(Debug, Clone, Default)]
+struct Text {
+    summary: Option<String>,
+    description: Option<String>,
+    tags: Vec<String>,
 }
 
 impl<K> Endpoint<K> {
-    pub(crate) const fn new(kind: K) -> Self {
+    pub(crate) fn new(kind: K) -> Self {
         Self {
             kind,
             limits: Limits::new(),
+            text: Text::default(),
         }
     }
 
-    /// Changes the endpoint's kind, keeping its limits.
+    /// Changes the endpoint's kind, keeping its settings.
     pub(crate) fn map<K2>(self, change: impl FnOnce(K) -> K2) -> Endpoint<K2> {
         Endpoint {
             kind: change(self.kind),
             limits: self.limits,
+            text: self.text,
         }
+    }
+
+    /// Sets the summary of the endpoint's operation in the
+    /// [OpenAPI document](crate::openapi), a short line.
+    pub fn summary(mut self, summary: impl Into<String>) -> Self {
+        self.text.summary = Some(summary.into());
+        self
+    }
+
+    /// Sets the description of the endpoint's operation in the
+    /// [OpenAPI document](crate::openapi), which may use Markdown.
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.text.description = Some(description.into());
+        self
+    }
+
+    /// Adds a tag to the endpoint's operation in the
+    /// [OpenAPI document](crate::openapi), which groups operations.
+    pub fn tag(mut self, tag: impl Into<String>) -> Self {
+        self.text.tags.push(tag.into());
+        self
     }
 
     /// Sets how long a request may take before it is answered with a
@@ -154,7 +192,8 @@ impl<K> fmt::Debug for Endpoint<K> {
     }
 }
 
-/// Sets the limits of a handler function, such as `classify.timeout(..)`.
+/// Sets the limits and text of a handler function, as in
+/// `classify.timeout(..)`.
 ///
 /// It makes the function an [`Endpoint`]. See the [module documentation](self).
 ///
@@ -184,6 +223,21 @@ pub trait EndpointExt: Sized {
     fn limits(self, limits: Limits) -> Endpoint<Self> {
         Endpoint::new(self).limits(limits)
     }
+
+    /// See [`Endpoint::summary`].
+    fn summary(self, summary: impl Into<String>) -> Endpoint<Self> {
+        Endpoint::new(self).summary(summary)
+    }
+
+    /// See [`Endpoint::description`].
+    fn description(self, description: impl Into<String>) -> Endpoint<Self> {
+        Endpoint::new(self).description(description)
+    }
+
+    /// See [`Endpoint::tag`].
+    fn tag(self, tag: impl Into<String>) -> Endpoint<Self> {
+        Endpoint::new(self).tag(tag)
+    }
 }
 
 impl<H: Clone + Send + 'static> EndpointExt for H {}
@@ -191,16 +245,23 @@ impl<H: Clone + Send + 'static> EndpointExt for H {}
 /// What [`Router::route`](crate::Router::route) takes: a handler or an
 /// [`Endpoint`].
 ///
-/// A handler is a function taking extractors. axum's method routers are
-/// handlers too but are not endpoints; route by method with an [`axum::Router`]
-/// in [`Router::merge`](crate::Router::merge).
+/// A handler is an async function taking twite's
+/// [extractors](crate::extract) and answering one of its
+/// [replies](crate::response): a [`Handler`]. Routing by method, or any
+/// other axum handler, goes in an [`axum::Router`] in
+/// [`Router::merge`](crate::Router::merge).
+///
+/// Every endpoint is documented in the application's
+/// [OpenAPI document](crate::openapi), from its extractors and reply.
 ///
 /// `M` tells apart the kinds of endpoint it is implemented for; it is
 /// inferred.
 #[diagnostic::on_unimplemented(
     message = "this cannot be an endpoint",
     label = "an endpoint is a handler function or an `Endpoint`, not a method router",
-    note = "endpoints answer POST; for other methods, merge an `axum::Router` with `Router::merge`"
+    note = "endpoints answer POST; for other methods, merge an `axum::Router` with `Router::merge`",
+    note = "a handler takes twite's extractors, the body last, and answers `Json`, `Text`, \
+            `Binary`, `()`, a stream, or a `Result` of one with an `Error`"
 )]
 pub trait IntoEndpoint<M, S>: Sized {
     /// The endpoint's routes, for an endpoint at `path`.
@@ -208,37 +269,66 @@ pub trait IntoEndpoint<M, S>: Sized {
     fn into_routes(self, path: &str) -> EndpointRoutes<S>;
 }
 
-/// What an endpoint makes of itself at a path: its handler, its limits, and
-/// the routes that come with it.
+/// What an endpoint makes of itself at a path: its handler, its limits, the
+/// routes that come with it, and their operations in the OpenAPI document.
 #[doc(hidden)]
-#[derive(Debug)]
 pub struct EndpointRoutes<S> {
     pub(crate) handler: MethodRouter<S>,
     pub(crate) limits: Limits,
+    /// The handler's operation.
+    pub(crate) operation: Documented,
     /// Routes that come with it, such as a task's.
     pub(crate) extra: Option<axum::Router<S>>,
+    /// The operations of the routes that come with it.
+    pub(crate) extra_operations: Vec<Documented>,
+    /// The models its handler uses, which the application must register.
+    pub(crate) uses: Vec<ModelId>,
 }
 
 impl<S> EndpointRoutes<S> {
-    /// The routes of an endpoint that is only a handler.
-    pub(crate) fn handler(handler: MethodRouter<S>) -> Self {
+    /// The routes of an endpoint that is only a handler, the `POST` at
+    /// `path` that `describe` describes.
+    pub(crate) fn handler(
+        handler: MethodRouter<S>,
+        path: &str,
+        describe: fn(&mut Spec<'_>),
+    ) -> Self {
+        let mut spec = Spec::models();
+        describe(&mut spec);
         Self {
             handler,
             limits: Limits::new(),
+            operation: Documented::post(path, describe),
             extra: None,
+            extra_operations: Vec::new(),
+            uses: spec.into_models(),
         }
     }
 }
 
-/// A handler function is an endpoint.
-impl<H, T, S> IntoEndpoint<T, S> for H
+impl<S> fmt::Debug for EndpointRoutes<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EndpointRoutes")
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The [`IntoEndpoint`] marker of a handler function.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct HandlerEndpoint<T>(PhantomData<fn() -> T>);
+
+/// A handler function is an endpoint, documented from its extractors and its
+/// reply.
+impl<H, T, S> IntoEndpoint<HandlerEndpoint<T>, S> for H
 where
     H: Handler<T, S>,
-    T: HandlerMarker + 'static,
+    T: 'static,
     S: Clone + Send + Sync + 'static,
 {
-    fn into_routes(self, _: &str) -> EndpointRoutes<S> {
-        EndpointRoutes::handler(post(self))
+    fn into_routes(self, path: &str) -> EndpointRoutes<S> {
+        EndpointRoutes::handler(post(AxumHandler::new(self)), path, H::describe)
     }
 }
 
@@ -254,48 +344,16 @@ where
     fn into_routes(self, path: &str) -> EndpointRoutes<S> {
         let mut routes = self.kind.into_routes(path);
         routes.limits = self.limits.over(routes.limits);
+        let text = self.text;
+        routes.operation = routes.operation.map(move |_, operation| {
+            if text.summary.is_some() {
+                operation.summary.clone_from(&text.summary);
+            }
+            if text.description.is_some() {
+                operation.description.clone_from(&text.description);
+            }
+            operation.tags.extend(text.tags.iter().cloned());
+        });
         routes
     }
 }
-
-/// The marker of a handler function that can be an endpoint; see
-/// [`IntoEndpoint`].
-#[doc(hidden)]
-pub trait HandlerMarker: sealed::Sealed {}
-
-mod sealed {
-    pub trait Sealed {}
-}
-
-impl sealed::Sealed for ((),) {}
-impl HandlerMarker for ((),) {}
-
-/// Implements [`HandlerMarker`] for the markers of axum's function handlers,
-/// `(M, T1, …, Tn)` for 1 to 16 arguments.
-macro_rules! handler_markers {
-    ($($ty:ident),*) => {
-        impl<M, $($ty,)*> sealed::Sealed for (M, $($ty,)*) {}
-        impl<M, $($ty,)*> HandlerMarker for (M, $($ty,)*) {}
-    };
-}
-
-handler_markers!(T1);
-handler_markers!(T1, T2);
-handler_markers!(T1, T2, T3);
-handler_markers!(T1, T2, T3, T4);
-handler_markers!(T1, T2, T3, T4, T5);
-handler_markers!(T1, T2, T3, T4, T5, T6);
-handler_markers!(T1, T2, T3, T4, T5, T6, T7);
-handler_markers!(T1, T2, T3, T4, T5, T6, T7, T8);
-handler_markers!(T1, T2, T3, T4, T5, T6, T7, T8, T9);
-handler_markers!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10);
-handler_markers!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11);
-handler_markers!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12);
-handler_markers!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13);
-handler_markers!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14);
-handler_markers!(
-    T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15
-);
-handler_markers!(
-    T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16
-);

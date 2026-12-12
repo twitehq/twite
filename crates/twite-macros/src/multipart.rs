@@ -50,6 +50,9 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     };
     let reads = fields.iter().map(|field| field.read(&private));
     let values = fields.iter().map(|field| field.value(&private));
+    let parts = fields.iter().map(|field| field.schema(&private));
+    let deny_unknown_fields = container.deny_unknown_fields;
+    let content_types = fields.iter().map(|field| field.content_types(&private));
 
     Ok(quote! {
         #[automatically_derived]
@@ -65,6 +68,18 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
                     }
                 }
                 ::core::result::Result::Ok(Self { #(#values),* })
+            }
+
+            fn schema(
+                generator: &mut #private::SchemaGenerator,
+            ) -> #private::Schema {
+                #private::form(::std::vec![#(#parts),*], #deny_unknown_fields)
+            }
+
+            fn content_types() -> ::std::vec::Vec<#private::PartContentTypes> {
+                let parts: [::core::option::Option<#private::PartContentTypes>; _] =
+                    [#(#content_types),*];
+                parts.into_iter().flatten().collect()
             }
         }
     })
@@ -218,6 +233,37 @@ impl Field {
             },
         };
         quote!(::core::option::Option::Some(#part) => { #limit #content_type #store })
+    }
+
+    /// The field's part in the form's schema.
+    fn schema(&self, private: &TokenStream) -> TokenStream {
+        let part = &self.part;
+        let inner = &self.inner;
+        let required = self.shape == Shape::Required && !self.default;
+        let repeated = self.shape == Shape::Repeated;
+        quote! {
+            #private::Part {
+                name: #part,
+                schema: <#inner as #private::FromField>::schema(generator),
+                required: #required,
+                repeated: #repeated,
+            }
+        }
+    }
+
+    /// The part's content types: the ones it accepts, or the one its type
+    /// is read as.
+    fn content_types(&self, private: &TokenStream) -> TokenStream {
+        let part = &self.part;
+        let inner = &self.inner;
+        let accepted = &self.content_types;
+        quote! {
+            #private::part_content_types(
+                #part,
+                &[#(#accepted),*],
+                <#inner as #private::FromField>::content_type(),
+            )
+        }
     }
 
     /// The field in the struct expression, from its variable.

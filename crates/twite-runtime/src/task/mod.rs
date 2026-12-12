@@ -22,8 +22,8 @@
 //! ```
 //! use std::time::Duration;
 //!
-//! use axum::Json;
 //! use twite_runtime::Router;
+//! use twite_runtime::extract::Json;
 //! use twite_runtime::task::{Tasks, task};
 //!
 //! async fn summarize(Json(text): Json<String>) -> Json<String> {
@@ -87,6 +87,7 @@
 //! [`Router::tasks`](crate::Router::tasks); converting it into the
 //! application sets them up, and picks up the tasks a durable store kept.
 
+mod openapi;
 mod status;
 pub mod store;
 mod tasks;
@@ -98,6 +99,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{FromRequestParts, MatchedPath, OriginalUri, Request};
 use axum::handler::Handler;
 use axum::http::header::{CONTENT_TYPE, LOCATION, RETRY_AFTER};
@@ -106,6 +108,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get, post};
 use axum::{Json, RequestExt as _};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tower::ServiceExt as _;
@@ -120,7 +123,6 @@ use self::store::{Idempotency, StoredRequest};
 use self::tasks::Scope;
 pub use self::tasks::Tasks;
 use crate::endpoint::{self, Endpoint, EndpointRoutes, IntoEndpoint, RouteTimeout};
-use crate::extract::Query;
 
 /// Where an endpoint's task routes are, under its path.
 const TASKS: &str = "/tasks";
@@ -173,10 +175,15 @@ where
         if let Some(extra) = inner.extra {
             routes = routes.merge(extra);
         }
+        let (operation, mut extra_operations) = self::openapi::operations(path, &inner.operation);
+        extra_operations.extend(inner.extra_operations);
         EndpointRoutes {
             handler: post(TaskRun(inner.handler)),
             limits: inner.limits,
+            operation,
             extra: Some(routes),
+            extra_operations,
+            uses: inner.uses,
         }
     }
 }
@@ -481,7 +488,7 @@ fn split_last(path: &str, count: usize) -> (&str, Vec<&str>) {
 }
 
 /// The query of `GET .../tasks/{task_id}`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct StatusQuery {
     /// How many seconds to wait for the task to finish.
     wait: Option<u64>,
@@ -490,8 +497,9 @@ struct StatusQuery {
 async fn status(
     tasks: Tasks,
     task: TaskPath<2>,
-    Query(query): Query<StatusQuery>,
+    query: std::result::Result<axum::extract::Query<StatusQuery>, QueryRejection>,
 ) -> Result<Response> {
+    let axum::extract::Query(query) = query?;
     let scope = Some(task.scope());
     let info = match query.wait {
         Some(seconds) => {
@@ -540,7 +548,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use axum::Json;
     use axum::http::header::{AUTHORIZATION, LOCATION, RETRY_AFTER};
     use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
     use serde_json::Value;
@@ -553,6 +560,7 @@ mod tests {
     };
     use crate::Router;
     use crate::batch::{Batch, Fixed, batch};
+    use crate::extract::{Json, Local, Text};
     use crate::testing::{self, Reply};
 
     const SLOW: Duration = Duration::from_secs(10);
@@ -605,30 +613,54 @@ mod tests {
         router.tasks(tasks).into()
     }
 
-    async fn slow() -> &'static str {
+    async fn slow() -> Text {
         tokio::time::sleep(SLOW).await;
-        "done"
+        Text::from("done")
     }
 
-    async fn shout(text: String) -> String {
-        text.to_uppercase()
+    async fn shout(Text(text): Text) -> Text {
+        Text(text.to_uppercase())
+    }
+
+    /// The request's `Authorization` header, or `none`.
+    #[derive(Clone)]
+    struct Credentials(String);
+
+    /// Copies the request's `Authorization` header into its extensions, for
+    /// handlers to read with [`Local`].
+    async fn keep_credentials(
+        mut request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        let credentials = request
+            .headers()
+            .get(AUTHORIZATION)
+            .map_or("none", |value| value.to_str().unwrap())
+            .to_owned();
+        request.extensions_mut().insert(Credentials(credentials));
+        next.run(request).await
     }
 
     /// A handler that fails on its first call and then answers with the
     /// request's `Authorization` header.
-    fn fails_once() -> impl Fn(HeaderMap) -> std::future::Ready<Result<String, Error>> + Clone {
+    fn fails_once() -> impl Fn(Local<Credentials>) -> std::future::Ready<Result<Text, Error>> + Clone
+    {
         let calls = Arc::new(AtomicUsize::new(0));
-        move |headers: HeaderMap| {
+        move |Local(Credentials(credentials))| {
             let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
             std::future::ready(if first {
                 Err(Error::unavailable("try again"))
             } else {
-                Ok(headers
-                    .get(AUTHORIZATION)
-                    .map_or("none", |value| value.to_str().unwrap())
-                    .to_owned())
+                Ok(Text(credentials))
             })
         }
+    }
+
+    /// `/flaky`, a [`fails_once`] task that sees the request's credentials.
+    fn flaky() -> Router {
+        Router::new()
+            .route("/flaky", task(fails_once()))
+            .layer(axum::middleware::from_fn(keep_credentials))
     }
 
     #[tokio::test(start_paused = true)]
@@ -660,7 +692,10 @@ mod tests {
     async fn error_responses_and_rejections_fail_the_task_and_are_kept() {
         let app = serve(
             Router::new()
-                .route("/forbidden", task(|| async { Error::forbidden("no") }))
+                .route(
+                    "/forbidden",
+                    task(|| async { Err::<(), _>(Error::forbidden("no")) }),
+                )
                 .route("/number", task(|Json(n): Json<u32>| async move { Json(n) })),
             Tasks::new(),
         );
@@ -689,7 +724,7 @@ mod tests {
                 task(|| async {
                     panic!("secret");
                     #[expect(unreachable_code, reason = "the handler needs a return type")]
-                    ""
+                    Text::default()
                 }),
             ),
             Tasks::new(),
@@ -938,7 +973,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = {
             let calls = Arc::clone(&calls);
-            move |text: String| {
+            move |text: Text| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 std::future::ready(text)
             }
@@ -984,10 +1019,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_retry_runs_the_request_again_with_the_retry_requests_credentials() {
-        let app = serve(
-            Router::new().route("/flaky", task(fails_once())),
-            Tasks::new(),
-        );
+        let app = serve(flaky(), Tasks::new());
 
         let submitted = send_with(
             &app,
@@ -1056,9 +1088,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn task_routes_and_retries_go_through_the_endpoints_middleware() {
-        let router = Router::new()
-            .route("/flaky", task(fails_once()))
-            .layer(axum::middleware::from_fn(require_authorization));
+        let router = flaky().layer(axum::middleware::from_fn(require_authorization));
         let app = serve(router, Tasks::new());
 
         let auth = [("authorization", "Bearer token")];
@@ -1120,7 +1150,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn finished_tasks_expire() {
         let app = serve(
-            Router::new().route("/quick", task(|| async { "quick" })),
+            Router::new().route("/quick", task(|| async { Text::from("quick") })),
             Tasks::new().ttl(Duration::from_secs(1)),
         );
 
@@ -1137,7 +1167,7 @@ mod tests {
     async fn large_requests_are_rejected_at_once() {
         let app = axum::Router::from(Router::new().route(
             "/echo",
-            task(|body: String| async move { body }).max_body_size(4),
+            task(|body: Text| async move { body }).max_body_size(4),
         ));
 
         let response = testing::post(&app, "/echo", "too long").await;
@@ -1146,8 +1176,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn nested_tasks_run_again_at_their_full_path() {
-        let api = Router::new().route("/flaky", task(fails_once()));
-        let app = serve(Router::new().nest("/api", api), Tasks::new());
+        let app = serve(Router::new().nest("/api", flaky()), Tasks::new());
 
         let id = submit(&app, "/api/flaky", None).await;
         tokio::time::sleep(Duration::from_millis(1)).await;
