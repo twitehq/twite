@@ -71,6 +71,13 @@ use crate::sealed::Sealed;
 ///     .model::<Embedder>();
 /// ```
 ///
+/// A swap runs to its end even if its caller goes away: an admin request
+/// that times out, `504`, while the model loads leaves the swap running, and
+/// its outcome unknown to the client. Check the generation serving, such as
+/// in the logs or the `twite.model.generation` metric, before trying again;
+/// or, for long loads, make the admin route a [task](crate::task), whose
+/// status says how it went.
+///
 /// They do not keep the application: once it is dropped, every method fails,
 /// as with one not built.
 #[derive(Clone)]
@@ -194,8 +201,9 @@ impl Models {
             .await
     }
 
-    /// The settings of the model `M`'s current instance, or of its first
-    /// load while it has none.
+    /// The settings of the model `M`'s current instance: the latest that
+    /// loaded, or, while none ever has, the first load's. A swap that fails
+    /// leaves them as they were, even if the model is failed.
     ///
     /// # Errors
     ///
@@ -857,5 +865,85 @@ mod tests {
             testing::get(&app, LIVEZ).await.status,
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_model_is_loading_while_it_recovers() {
+        let config = LoadedConfig::from_toml("[models.weights]\nfail = true").unwrap();
+        let (router, _) = app();
+        let router = router.config(&config).unwrap();
+        let models = router.models();
+        let app = axum::Router::from(router);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            testing::get(&app, LIVEZ).await.status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let recovering = tokio::spawn({
+            let models = models.clone();
+            async move { models.replace_with::<Weights>(settings(2)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Halfway through its one-second load: alive, and loading.
+        assert_eq!(testing::get(&app, LIVEZ).await.status, StatusCode::OK);
+        let reply = send(&app, request(Method::POST, "/version", None)).await;
+        assert_eq!(reply.body["code"], MODEL_LOADING);
+
+        assert_eq!(recovering.await.unwrap().unwrap().generation, 1);
+        assert_eq!(version_of(&app).await, json!([2, 1, false]));
+    }
+
+    // On the real clock: time does not move on its own while a blocking task
+    // runs, as the destructor does.
+    #[tokio::test]
+    async fn a_replacement_gives_up_on_a_destructor_that_blocks() {
+        use std::sync::Mutex;
+        use std::sync::mpsc::{Receiver, channel};
+
+        static RELEASE: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+
+        /// Its first instance frees once released.
+        struct Stuck;
+
+        impl Drop for Stuck {
+            fn drop(&mut self) {
+                let release = RELEASE.lock().unwrap().take();
+                if let Some(release) = release {
+                    let _ = release.recv();
+                }
+            }
+        }
+
+        crate::testing::model_settings!(StuckConfig = "stuck");
+
+        impl Load for Stuck {
+            type Config = StuckConfig;
+
+            async fn load(_: StuckConfig) -> Result<Self> {
+                tokio::task::yield_now().await;
+                Ok(Self)
+            }
+        }
+
+        let (release, waiting) = channel();
+        *RELEASE.lock().unwrap() = Some(waiting);
+        let router = Router::new()
+            .model::<Stuck>()
+            .health(Probes::new())
+            .limits(Limits::new().timeout(Duration::from_millis(200)));
+        let models = router.models();
+        let app = axum::Router::from(router);
+        while testing::get(&app, READYZ).await.status != StatusCode::OK {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let error = models.replace::<Stuck>().await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Internal);
+        assert_eq!(
+            testing::get(&app, LIVEZ).await.status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        release.send(()).unwrap();
     }
 }

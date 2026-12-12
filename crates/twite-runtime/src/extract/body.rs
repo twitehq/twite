@@ -244,6 +244,7 @@ where
     fn describe(spec: &mut Spec<'_>) {
         spec.document(|ctx, operation| {
             openapi::set_body(ctx, operation, "*/*", openapi::binary());
+            openapi::add_errors(ctx, operation, &[(400, "The body could not be read.")]);
         });
     }
 }

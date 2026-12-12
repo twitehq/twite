@@ -4,7 +4,7 @@
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use serde::de::IgnoredAny;
@@ -150,8 +150,9 @@ pub(crate) fn start_all(
 #[derive(Clone)]
 pub(crate) struct Registry {
     handles: Arc<HashMap<TypeId, Arc<dyn Started>>>,
-    /// The batchers, by endpoint, each a `Batcher` of its endpoint's types.
-    batchers: Arc<Mutex<HashMap<usize, Box<dyn Any + Send + Sync>>>>,
+    /// The batchers, by endpoint, each a `Batcher` of its endpoint's types,
+    /// in a cell of its own, which starts it without holding the map.
+    batchers: Arc<Mutex<HashMap<usize, Batcher>>>,
     /// How long a replacement waits for the requests still running on an
     /// instance: the application's request timeout.
     drain: Duration,
@@ -167,6 +168,9 @@ impl Default for Registry {
     }
 }
 
+/// An endpoint's batcher, once started.
+type Batcher = Arc<OnceLock<Box<dyn Any + Send + Sync>>>;
+
 /// A [`Registry`] that does not keep the application's models, nor its
 /// batchers: what a batcher reads models through, as the registry owns it.
 ///
@@ -175,7 +179,7 @@ impl Default for Registry {
 #[derive(Clone)]
 pub struct WeakRegistry {
     handles: Weak<HashMap<TypeId, Arc<dyn Started>>>,
-    batchers: Weak<Mutex<HashMap<usize, Box<dyn Any + Send + Sync>>>>,
+    batchers: Weak<Mutex<HashMap<usize, Batcher>>>,
     drain: Duration,
 }
 
@@ -224,10 +228,14 @@ impl Registry {
         endpoint: usize,
         start: impl FnOnce() -> B,
     ) -> B {
-        let mut batchers = self.batchers.lock().unwrap_or_else(PoisonError::into_inner);
-        batchers
-            .entry(endpoint)
-            .or_insert_with(|| Box::new(start()))
+        let cell = Arc::clone(
+            self.batchers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(endpoint)
+                .or_default(),
+        );
+        cell.get_or_init(|| Box::new(start()))
             .downcast_ref::<B>()
             .expect("an endpoint's batcher has the endpoint's types")
             .clone()

@@ -71,10 +71,11 @@ async fn classify(model: Model<Sentiment>, Json(text): Json<String>) -> Json<boo
 #[cfg(unix)]
 async fn reload_on_hangup(models: Models) -> std::io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
+    use twite::model::MODEL_LOADING;
 
     let mut hangups = signal(SignalKind::hangup())?;
     while hangups.recv().await.is_some() {
-        let settings = LoadedConfig::load().and_then(|config| config.get());
+        let settings = LoadedConfig::load().and_then(|config| settings(&config));
         let reloaded = match settings {
             Ok(settings) => models.reload_if_changed::<Sentiment>(settings).await,
             Err(error) => {
@@ -85,10 +86,36 @@ async fn reload_on_hangup(models: Models) -> std::io::Result<()> {
         match reloaded {
             Ok(Some(reloaded)) => tracing::info!(generation = reloaded.generation, "reloaded"),
             Ok(None) => tracing::info!("settings unchanged"),
-            Err(error) => tracing::error!(%error, "reload failed; the previous model serves"),
+            Err(error) if error.code() == MODEL_LOADING => {
+                tracing::warn!("the model is still loading: send SIGHUP again once it is ready");
+            }
+            Err(error) => tracing::error!(%error, "reload failed"),
         }
     }
     Ok(())
+}
+
+/// The model's settings, of a configuration whose `[models]` names no other
+/// model: a misspelled section is an error, as it is at start-up, not the
+/// defaults.
+#[cfg(unix)]
+fn settings(config: &LoadedConfig) -> Result<SentimentConfig, twite::config::ConfigError> {
+    use std::collections::BTreeMap;
+
+    use serde::de::IgnoredAny;
+    use twite::config::ConfigError;
+
+    #[expect(
+        clippy::zero_sized_map_values,
+        reason = "only the sections' names are read"
+    )]
+    let sections: BTreeMap<String, IgnoredAny> = config.section("models")?;
+    if let Some(unknown) = sections.keys().find(|name| *name != "sentiment") {
+        return Err(ConfigError::new(format!(
+            "[models] names `{unknown}`, no model"
+        )));
+    }
+    config.get()
 }
 
 #[tokio::main]

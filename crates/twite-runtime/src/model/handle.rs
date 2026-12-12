@@ -331,12 +331,23 @@ impl<M: Load> Slot<M> {
             // Recorded, so that a replacement after this one stops halfway
             // waits for it too.
             self.record_retiring(&model);
-            let disposed = tokio::task::spawn_blocking(move || drop(model)).await;
-            if let Err(error) = disposed {
+            let disposing = tokio::task::spawn_blocking(move || drop(model));
+            // Within the drain's time: a destructor that blocks fails the
+            // model, freeing on, rather than holding the swap.
+            let disposed = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, disposing).await,
+                None => Ok(disposing.await),
+            };
+            let failure = match disposed {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(format!("failed to be freed: {error}")),
+                Err(_) => Some(format!("was still being freed after {}s", drain.as_secs())),
+            };
+            if let Some(failure) = failure {
                 // Its memory may not be freed: the next one does not load.
                 self.write().state = State::Failed;
                 return Err(Error::internal(format!(
-                    "the model `{}` failed to be freed: {error}",
+                    "the model `{}` {failure}",
                     name::<M>()
                 )));
             }
@@ -345,6 +356,10 @@ impl<M: Load> Slot<M> {
                 generation,
                 "model freed to load the next one"
             );
+        } else {
+            // A failed model's recovery: loading, as the first load is, so
+            // that liveness passes while it may succeed.
+            self.write().state = State::Loading;
         }
 
         let settings = config.clone();
@@ -413,7 +428,11 @@ async fn load<M: Load>(current: Option<&M>, config: M::Config) -> Result<M> {
             Some(current) => current.reload(config).await?,
             None => M::load(config).await?,
         };
-        model.warm_up().await?;
+        if let Err(error) = model.warm_up().await {
+            // Freed on a blocking thread, as a retired one is.
+            let _ = tokio::task::spawn_blocking(move || drop(model)).await;
+            return Err(error);
+        }
         Ok(model)
     };
     AssertUnwindSafe(loading)
@@ -425,17 +444,26 @@ async fn load<M: Load>(current: Option<&M>, config: M::Config) -> Result<M> {
 /// Waits until `done`, checking with a growing interval, up to `deadline`.
 /// Whether it is done.
 async fn wait_until(done: impl Fn() -> bool, deadline: Option<tokio::time::Instant>) -> bool {
+    if done() {
+        return true;
+    }
     let mut wait = Duration::from_millis(10);
-    while !done() {
+    loop {
         let now = tokio::time::Instant::now();
         if deadline.is_some_and(|deadline| now >= deadline) {
             return false;
         }
         let next = deadline.map_or(now + wait, |deadline| deadline.min(now + wait));
         tokio::time::sleep_until(next).await;
+        // Seen done past the deadline is late, however soon after.
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() > deadline) {
+            return false;
+        }
+        if done() {
+            return true;
+        }
         wait = (wait * 2).min(Duration::from_secs(1));
     }
-    true
 }
 
 /// Waits up to `deadline` for `model` to be held by `holders` alone, the

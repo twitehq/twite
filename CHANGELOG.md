@@ -35,7 +35,8 @@ and this project adheres to
 - `twite-config`: `LoadedConfig`, a service's settings as a document of
   sections, loaded with figment by `LoadedConfig::load` from `twite.toml` or
   the file named by `TWITE_CONFIG`, then `TWITE_` environment variables
-  (`TWITE_SERVER__TIMEOUT=30s`). A section's settings are a `Config`, a
+  (`TWITE_SERVER__TIMEOUT=30s`); a file that does not parse is an error
+  when loaded. A section's settings are a `Config`, a
   type that names its section (`ServerConfig` is `[server]`), read with
   `LoadedConfig::get`; without its section it is read from an empty one, so
   required settings are errors and `#[serde(default)]` ones take defaults; `#[derive(Config)]`, with the `macros` feature, names

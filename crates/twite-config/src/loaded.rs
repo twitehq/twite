@@ -33,7 +33,8 @@ impl LoadedConfig {
     ///
     /// # Errors
     ///
-    /// If `TWITE_CONFIG` names a file that does not exist.
+    /// If `TWITE_CONFIG` names a file that does not exist, or the file does
+    /// not parse.
     pub fn load() -> Result<Self, ConfigError> {
         let file = match std::env::var_os(CONFIG_FILE_VAR).map(PathBuf::from) {
             Some(path) if !path.is_file() => {
@@ -50,9 +51,13 @@ impl LoadedConfig {
         if let Some(file) = file {
             figment = figment.merge(Toml::file_exact(file));
         }
-        Ok(Self {
-            figment: figment.merge(environment()),
-        })
+        let figment = figment.merge(environment());
+        // Read now, so that a file that does not parse is an error here, not
+        // sections silently missing, and so their defaults, later.
+        figment
+            .extract::<figment::value::Dict>()
+            .map_err(ConfigError::from)?;
+        Ok(Self { figment })
     }
 
     /// A configuration from TOML. Environment variables are not read.
@@ -274,6 +279,11 @@ mod tests {
             assert_eq!(config.get::<Server>().unwrap(), Server::default());
 
             jail.set_env("TWITE_CONFIG", "/no/such/twite.toml");
+            assert!(LoadedConfig::load().is_err());
+
+            // A file that does not parse is an error, not missing sections.
+            jail.create_file("broken.toml", "[models.sentiment\npositive = []")?;
+            jail.set_env("TWITE_CONFIG", "broken.toml");
             assert!(LoadedConfig::load().is_err());
             Ok(())
         });

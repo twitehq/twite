@@ -670,7 +670,7 @@ fn add_path_parameters(path: &str, operation: &mut Operation) {
     for name in names {
         // Every capture has its place in a tuple's schemas, documented by
         // another extractor or not.
-        let positional = schemas.next();
+        let unnamed = schemas.next().or_else(|| each.clone());
         let mut documented = false;
         for parameter in &mut operation.parameters {
             if let ReferenceOr::Item(Parameter::Path { parameter_data, .. }) = parameter
@@ -680,13 +680,21 @@ fn add_path_parameters(path: &str, operation: &mut Operation) {
                 // schema, but a path parameter always is.
                 parameter_data.required = true;
                 documented = true;
+                // Another `Path<T>` of the capture without its name: it
+                // must pass both.
+                if let (Some(unnamed), ParameterSchemaOrContent::Schema(schema)) =
+                    (&unnamed, &mut parameter_data.format)
+                    && let Ok(merged) =
+                        schemars::Schema::try_from(both(schema.json_schema.as_value(), unnamed))
+                {
+                    schema.json_schema = merged;
+                }
             }
         }
         if documented {
             continue;
         }
-        let schema = positional
-            .or_else(|| each.clone())
+        let schema = unnamed
             .and_then(|schema| schemars::Schema::try_from(schema).ok())
             .unwrap_or_else(|| schemars::json_schema!({"type": "string"}));
         operation
@@ -1019,6 +1027,12 @@ mod tests {
         async fn conflicting(_: Query<PageText>, _: Query<Page>) {}
         async fn scalars(_: Path<u64>, _: Path<String>) {}
         async fn exclusive(_: Path<u64>, _: Path<bool>) {}
+        #[derive(Deserialize, JsonSchema)]
+        struct Named {
+            #[expect(dead_code, reason = "only its documentation is tested")]
+            id: String,
+        }
+        async fn named(_: Path<Named>, _: Path<u32>) {}
 
         let app: axum::Router = Router::new()
             .route("/status/{{name}}", status)
@@ -1028,6 +1042,7 @@ mod tests {
             .route("/conflicting", conflicting)
             .route("/scalars/{id}", scalars)
             .route("/exclusive/{id}", exclusive)
+            .route("/named/{id}", named)
             .route("/caf{{é}}", status)
             .openapi(OpenApi::new("paths", "1.0.0"))
             .into();
@@ -1079,6 +1094,11 @@ mod tests {
         let all_of = exclusive["schema"]["allOf"].as_array().unwrap();
         let types: Vec<&Value> = all_of.iter().map(|schema| &schema["type"]).collect();
         assert_eq!(types, ["integer", "boolean"], "{exclusive}");
+        // And for a named and an unnamed one.
+        assert_eq!(
+            parameters("/named/{id}"),
+            [("id".to_owned(), "integer".into())]
+        );
         // A query read twice is one parameter.
         assert_eq!(
             parameters("/twice"),
