@@ -184,7 +184,10 @@ impl OpenApi {
         };
         // Relative, so the page works under a prefix the application is
         // nested or proxied at.
-        match page(&relative(docs_path, &self.path), &self.info.title) {
+        match page(
+            &in_script(&relative(docs_path, &self.path)),
+            &self.info.title,
+        ) {
             Some(html) => {
                 let html = Bytes::from(html);
                 router.route(
@@ -804,7 +807,7 @@ fn relative(from: &str, to: &str) -> String {
         .count();
     let mut parts: Vec<&str> = vec![".."; directories.len() - common];
     parts.extend(&to[common..]);
-    let relative = match parts.join("/") {
+    match parts.join("/") {
         // The page's own directory, such as `/` from `/docs`.
         relative if relative.is_empty() => "./".to_owned(),
         // A first segment with a colon would read as a scheme, as `api:` in
@@ -818,15 +821,18 @@ fn relative(from: &str, to: &str) -> String {
             format!("./{relative}")
         }
         relative => relative,
-    };
-    // The pages put the URL in a JavaScript string, in HTML: characters
-    // that would end either are percent-encoded, as a URL may have them.
-    relative
-        .replace('\'', "%27")
-        .replace('"', "%22")
-        .replace('\\', "%5C")
-        .replace('<', "%3C")
-        .replace('>', "%3E")
+    }
+}
+
+/// `url` for a JavaScript string in a page's script, as the pages put it:
+/// what would end the string, or the script, escaped, its value the same.
+fn in_script(url: &str) -> String {
+    url.chars()
+        .map(|character| match character {
+            '\'' | '"' | '\\' | '<' | '>' | '&' => format!("\\u{:04X}", u32::from(character)),
+            character => character.to_string(),
+        })
+        .collect()
 }
 
 /// Adds error responses with these statuses and descriptions, merged with
@@ -861,7 +867,7 @@ mod tests {
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
 
-    use super::{OpenApi, operation_id, relative};
+    use super::{OpenApi, in_script, operation_id, relative};
     use crate::batch::{Batch, batch};
     use crate::endpoint::EndpointExt as _;
     use crate::extract::{Json, Path, Query, Text as Plain};
@@ -952,7 +958,7 @@ mod tests {
     #[derive(Deserialize, JsonSchema)]
     #[serde(untagged)]
     enum Key {
-        Id { id: u32 },
+        Id { id: String },
         Name { name: String },
     }
 
@@ -965,7 +971,7 @@ mod tests {
 
     async fn lookup(Path(lookup): Path<Lookup>) -> Plain {
         match lookup.key {
-            Key::Id { id } => id.to_string().into(),
+            Key::Id { id } => id.into(),
             Key::Name { name } => name.into(),
         }
     }
@@ -1128,6 +1134,125 @@ mod tests {
             Some(2),
             "{by}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_path_documents_a_flattened_enums_fields() {
+        /// What to find by.
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        #[serde(tag = "by")]
+        enum Filter {
+            Name { name: String },
+            Alias { name: String },
+        }
+
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        struct Find {
+            #[serde(flatten)]
+            filter: Filter,
+        }
+
+        async fn find(Path(find): Path<Find>) -> Plain {
+            match find.filter {
+                Filter::Name { name } | Filter::Alias { name } => name.into(),
+            }
+        }
+
+        let app: axum::Router = Router::new()
+            .route("/find/{by}/{name}", find)
+            .openapi(OpenApi::new("find", "1.0.0"))
+            .into();
+        let reply = testing::send(
+            &app,
+            testing::request(axum::http::Method::POST, "/find/Alias/ada", None),
+        )
+        .await;
+        assert_eq!(reply.body, "ada");
+        let document = testing::get(&app, "/openapi.json").await.body;
+        let parameters = &document["paths"]["/find/{by}/{name}"]["post"]["parameters"];
+        // The tag's variants, not any string.
+        assert_eq!(parameters[0]["name"], "by");
+        assert_eq!(
+            parameters[0]["schema"]["anyOf"].as_array().map(Vec::len),
+            Some(2),
+            "{parameters}"
+        );
+        assert_eq!(parameters[1]["name"], "name");
+        assert_eq!(parameters[1]["schema"]["type"], "string");
+    }
+
+    #[tokio::test]
+    async fn a_query_field_its_object_requires_is_required() {
+        /// Requires `name`, which a schema it composes has.
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "only its schema is read")]
+        struct Named {
+            name: String,
+        }
+
+        impl JsonSchema for Named {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                "Named".into()
+            }
+
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                schemars::json_schema!({
+                    "type": "object",
+                    "required": ["name"],
+                    "allOf": [{"properties": {"name": {"type": "string"}}}],
+                })
+            }
+        }
+
+        async fn named(_: Query<Named>) {}
+
+        let app: axum::Router = Router::new()
+            .route("/named", named)
+            .openapi(OpenApi::new("named", "1.0.0"))
+            .into();
+        let document = testing::get(&app, "/openapi.json").await.body;
+        let name = &document["paths"]["/named"]["post"]["parameters"][0];
+        assert_eq!(name["name"], "name");
+        assert_eq!(name["required"], true, "{name}");
+    }
+
+    #[tokio::test]
+    async fn a_task_id_takes_a_name_its_endpoint_does_not_capture() {
+        async fn job(Path(id): Path<u32>) -> Plain {
+            id.to_string().into()
+        }
+
+        let app: axum::Router = Router::new()
+            .route("/jobs/{task_id}", task(job))
+            .tasks(Tasks::new())
+            .openapi(OpenApi::new("jobs", "1.0.0"))
+            .into();
+        let document = testing::get(&app, "/openapi.json").await.body;
+        let parameters =
+            &document["paths"]["/jobs/{task_id}/tasks/{task_id_2}"]["get"]["parameters"];
+        let types: Vec<(&str, &str)> = parameters
+            .as_array()
+            .unwrap_or_else(|| panic!("{document}"))
+            .iter()
+            .filter(|parameter| parameter["in"] == "path")
+            .map(|parameter| {
+                let name = parameter["name"].as_str().unwrap();
+                (name, parameter["schema"]["type"].as_str().unwrap_or("?"))
+            })
+            .collect();
+        assert_eq!(types, [("task_id_2", "string"), ("task_id", "integer")]);
+
+        // The routes read the id by its place.
+        let reply = testing::send(
+            &app,
+            testing::request(axum::http::Method::POST, "/jobs/7", None),
+        )
+        .await;
+        let task = reply.headers[axum::http::header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(testing::get(&app, &task).await.status, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1508,8 +1633,8 @@ mod tests {
             }
         }
 
-        // An object whose fields are not plain properties: strings, not its
-        // whole schema on one parameter.
+        // A flattened enum's fields, of their own schemas, not its whole
+        // schema on one parameter.
         let lookup = &document["paths"]["/lookup/{id}"]["post"]["parameters"];
         assert_eq!(lookup[0]["name"], "id");
         assert_eq!(lookup[0]["schema"]["type"], "string");
@@ -1712,9 +1837,15 @@ mod tests {
         assert_eq!(relative("/spec/ui", "/spec/v1.json"), "v1.json");
         assert_eq!(relative("/docs", "/api:v1"), "./api:v1");
         assert_eq!(relative("/docs", "/v1/api:x"), "v1/api:x");
+        // The URL itself, as the route is registered: escaped for the page
+        // only, where its value is the same.
         assert_eq!(
             relative("/docs", "/team's/<openapi>.json"),
-            "team%27s/%3Copenapi%3E.json"
+            "team's/<openapi>.json"
+        );
+        assert_eq!(
+            in_script("team's/<openapi>.json"),
+            r"team\u0027s/\u003Copenapi\u003E.json"
         );
     }
 

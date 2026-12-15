@@ -192,6 +192,8 @@ impl<M: Load> ModelHandle<M> {
                 retiring: Mutex::default(),
             }),
         };
+        // Published as every state is: none serves yet.
+        handle.slot.write().set(State::Loading);
         let slot = Arc::clone(&handle.slot);
         // Made before the task, so that one dropped before it first runs
         // drops it too.
@@ -426,7 +428,10 @@ impl<M: Load> Slot<M> {
             // Recorded, so that a replacement after this one stops halfway
             // waits for it too.
             self.record_retiring(&model);
-            let disposing = tokio::task::spawn_blocking(move || drop(model));
+            let disposing = tokio::task::spawn_blocking(move || {
+                drop(model);
+                tokio::time::Instant::now()
+            });
             // Within the drain's time: a destructor that blocks fails the
             // model, freeing on, rather than holding the swap.
             let disposed = match deadline {
@@ -434,7 +439,11 @@ impl<M: Load> Slot<M> {
                 None => Ok(disposing.await),
             };
             let failure = match disposed {
-                Ok(Ok(())) => None,
+                // When it finished, not when this saw it: late is late.
+                Ok(Ok(done)) if deadline.is_some_and(|deadline| done > deadline) => {
+                    Some(format!("was still being freed after {}s", drain.as_secs()))
+                }
+                Ok(Ok(_)) => None,
                 Ok(Err(error)) => Some(format!("failed to be freed: {error}")),
                 Err(_) => Some(format!("was still being freed after {}s", drain.as_secs())),
             };
@@ -463,7 +472,7 @@ impl<M: Load> Slot<M> {
             Err(error) => error,
         };
         if serving {
-            self.roll_back(deadline, drain).await;
+            self.roll_back(drain).await;
         } else {
             self.write().set(State::Failed);
         }
@@ -472,8 +481,10 @@ impl<M: Load> Slot<M> {
 
     /// After the next instance failed to load in place of the previous one,
     /// loads the previous settings again: once the instance rejected, if any,
-    /// is freed in time, not over its memory. Fails the model otherwise.
-    async fn roll_back(&self, deadline: Option<tokio::time::Instant>, drain: Duration) {
+    /// is freed, within `drain` from now, not over its memory. Fails the
+    /// model otherwise.
+    async fn roll_back(&self, drain: Duration) {
+        let deadline = tokio::time::Instant::now().checked_add(drain);
         let rejected = if freed(&self.retiring(), deadline).await {
             self.not_freed()
         } else {
@@ -581,8 +592,9 @@ async fn load<M: Load>(slot: &Slot<M>, current: Option<&M>, config: M::Config) -
             Some(current) => current.reload(config).await?,
             None => M::load(config).await?,
         };
-        // Caught here, so that the candidate is freed as on an error.
-        let warmed = caught(AssertUnwindSafe(model.warm_up())).await;
+        // Called and caught here, so that a panic, even making the future,
+        // frees the candidate as an error does, not as it unwinds.
+        let warmed = caught(AssertUnwindSafe(async { model.warm_up().await })).await;
         if let Err(error) = warmed {
             // Freed on a blocking thread, as a retired one is, and recorded:
             // a replacement or recovery waits for it, within its time, and
@@ -1024,7 +1036,55 @@ mod tests {
         // Recorded, for a recovery to wait for, and freed.
         let recorded = handle.slot.retiring.lock().unwrap().clone();
         assert_eq!(recorded.len(), 1);
+        // Set once the instance's last field drops, after the model's.
+        assert!(freed(&recorded, None).await);
         assert_eq!(recorded[0].load(Ordering::Acquire), super::FREED);
+    }
+
+    #[tokio::test]
+    async fn a_candidate_whose_warm_up_panics_making_its_future_is_freed_aside() {
+        use std::sync::Mutex;
+        use std::thread::ThreadId;
+
+        /// The thread that freed the candidate.
+        static FREED_ON: Mutex<Option<ThreadId>> = Mutex::new(None);
+
+        /// Panics before its warm-up's future exists.
+        struct Hasty;
+
+        impl Drop for Hasty {
+            fn drop(&mut self) {
+                *FREED_ON.lock().unwrap() = Some(std::thread::current().id());
+            }
+        }
+
+        crate::testing::model_settings!(HastyConfig = "hasty");
+
+        impl Load for Hasty {
+            type Config = HastyConfig;
+
+            fn load(_: HastyConfig) -> impl Future<Output = Result<Self>> + Send {
+                std::future::ready(Ok(Self))
+            }
+
+            fn warm_up(&self) -> impl Future<Output = Result<()>> + Send {
+                panic!("broken warm-up");
+                #[expect(unreachable_code, reason = "the future's type")]
+                async {
+                    Ok(())
+                }
+            }
+        }
+
+        let handle = ModelHandle::<Hasty>::start(HastyConfig {});
+        let freed_on = loop {
+            if let Some(freed_on) = *FREED_ON.lock().unwrap() {
+                break freed_on;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_ne!(freed_on, std::thread::current().id(), "freed aside");
+        assert_eq!(handle.slot.retiring.lock().unwrap().len(), 1, "recorded");
     }
 
     #[test]

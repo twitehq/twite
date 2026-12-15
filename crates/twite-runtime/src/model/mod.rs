@@ -82,8 +82,10 @@
 //!
 //! Work already accepted waits for a model that loads instead: a
 //! [task](crate::task), queued or recovered when the application starts,
-//! within its time, and a request already in a [batch](crate::batch), within
-//! its own. A new request to a batch endpoint is refused, as at any other.
+//! stays pending until the models its route uses loaded, and a request
+//! already in a [batch](crate::batch) waits within its own time; a batch no
+//! caller waits for any more does not run. A new request to a batch endpoint
+//! is refused, as at any other.
 //!
 //! # Reloading
 //!

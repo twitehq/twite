@@ -4,8 +4,10 @@
 use std::any::type_name;
 
 use aide::generate::GenContext;
-use aide::openapi::{Operation, Parameter, ParameterData, ParameterSchemaOrContent, QueryStyle};
-use aide::operation::{ParamLocation, add_parameters, parameters_from_schema};
+use aide::openapi::{
+    Operation, Parameter, ParameterData, ParameterSchemaOrContent, PathStyle, QueryStyle,
+};
+use aide::operation::add_parameters;
 use axum::extract::FromRef;
 use axum::http::request::Parts;
 use schemars::JsonSchema;
@@ -55,8 +57,13 @@ where
 fn document_path<T: JsonSchema>(ctx: &mut GenContext, operation: &mut Operation) {
     let schema = ctx.schema.subschema_for::<T>();
     let resolved = ctx.resolve_schema(&schema).clone();
-    if resolved.get("properties").is_some() {
-        let parameters = parameters_from_schema(ctx, schema, ParamLocation::Path);
+    // An object's fields, a flattened enum's too, are the parameters of
+    // their names: not a map's, whose values all have one schema.
+    let map = resolved
+        .get("additionalProperties")
+        .is_some_and(serde_json::Value::is_object);
+    if !map && is_object(ctx, resolved.as_value()) {
+        let parameters = named_parameters(ctx, &schema, Location::Path);
         add_parameters(ctx, operation, parameters);
         return;
     }
@@ -75,10 +82,6 @@ fn document_path<T: JsonSchema>(ctx: &mut GenContext, operation: &mut Operation)
             _ => each.clone(),
         };
         serde_json::json!({"each": each})
-    } else if is_object(ctx, resolved.as_value()) {
-        // An object whose fields are not plain properties, such as a
-        // flattened enum's: its values are documented as strings.
-        return;
     } else {
         serde_json::json!([schema.to_value()])
     };
@@ -168,6 +171,10 @@ fn fields(ctx: &GenContext, schema: &serde_json::Value) -> Vec<(String, Field)> 
             add_field(&mut fields, name, field);
         }
     }
+    // The object's own requirements cover the fields it composes too.
+    for (name, field) in &mut fields {
+        field.required |= required.contains(&name.as_str());
+    }
     fields
 }
 
@@ -221,36 +228,52 @@ fn add_field(fields: &mut Vec<(String, Field)>, name: String, field: Field) {
     }
 }
 
-/// The query parameters of `T`: every field a query can carry.
-fn query_parameters<T: JsonSchema>(ctx: &mut GenContext) -> Vec<Parameter> {
-    let schema = ctx.schema.subschema_for::<T>();
+/// Where named parameters are.
+#[derive(Clone, Copy)]
+enum Location {
+    Path,
+    Query,
+}
+
+/// The parameters of `schema`'s fields, an object's: every one it can have.
+fn named_parameters(
+    ctx: &GenContext,
+    schema: &schemars::Schema,
+    location: Location,
+) -> Vec<Parameter> {
     fields(ctx, schema.as_value())
         .into_iter()
         .filter_map(|(name, field)| {
             let schema = schemars::Schema::try_from(field.schema).ok()?;
-            let description = schema
-                .get("description")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-            Some(Parameter::Query {
-                parameter_data: ParameterData {
-                    name,
-                    description,
-                    required: field.required,
-                    deprecated: None,
-                    format: ParameterSchemaOrContent::Schema(aide::openapi::SchemaObject {
-                        json_schema: schema,
-                        example: None,
-                        external_docs: None,
-                    }),
+            let parameter_data = ParameterData {
+                name,
+                description: schema
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                required: field.required,
+                deprecated: None,
+                format: ParameterSchemaOrContent::Schema(aide::openapi::SchemaObject {
+                    json_schema: schema,
                     example: None,
-                    examples: std::iter::empty().collect(),
-                    explode: None,
-                    extensions: std::iter::empty().collect(),
+                    external_docs: None,
+                }),
+                example: None,
+                examples: std::iter::empty().collect(),
+                explode: None,
+                extensions: std::iter::empty().collect(),
+            };
+            Some(match location {
+                Location::Path => Parameter::Path {
+                    parameter_data,
+                    style: PathStyle::Simple,
                 },
-                allow_reserved: false,
-                style: QueryStyle::Form,
-                allow_empty_value: None,
+                Location::Query => Parameter::Query {
+                    parameter_data,
+                    allow_reserved: false,
+                    style: QueryStyle::Form,
+                    allow_empty_value: None,
+                },
             })
         })
         .collect()
@@ -320,7 +343,8 @@ where
     fn describe(spec: &mut Spec<'_>) {
         spec.document(|ctx, operation| {
             // Its fields, a flattened enum's too.
-            let parameters = query_parameters::<T>(ctx);
+            let schema = ctx.schema.subschema_for::<T>();
+            let parameters = named_parameters(ctx, &schema, Location::Query);
             add_parameters(ctx, operation, parameters);
             openapi::add_errors(ctx, operation, &[(400, "The query does not parse.")]);
         });

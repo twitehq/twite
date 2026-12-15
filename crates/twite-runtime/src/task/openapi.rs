@@ -6,30 +6,21 @@ use aide::openapi::{
     Operation, Parameter, ParameterData, ParameterSchemaOrContent, ReferenceOr, Response,
     SchemaObject, StatusCode,
 };
-use schemars::JsonSchema;
-use serde::Deserialize;
 
-use super::{StatusQuery, TaskInfo, route_paths};
-use crate::extract::{FromRequestParts, Path, Query};
+use super::{StatusQuery, TaskInfo, route_paths, task_id};
+use crate::extract::{FromRequestParts, Query};
 use crate::openapi::{self, Documented};
 use crate::sealed::Spec;
-
-/// The task id in the task routes' paths.
-#[derive(Deserialize, JsonSchema)]
-#[expect(dead_code, reason = "only its schema is used")]
-struct TaskId {
-    /// The task's id, from the `Location` its endpoint answered with.
-    task_id: String,
-}
 
 /// The operations of the task endpoint at `path`, whose own handler's is
 /// `inner`: its own, which accepts tasks, and its task routes'.
 pub(super) fn operations(path: &str, inner: &Documented) -> (Documented, Vec<Documented>) {
     let [task, result, cancel, retry] = route_paths(path);
+    let task_id = &task_id(path);
 
     let submit = inner.clone().map(submitted);
 
-    let status = route(inner, "get", &task, |ctx, operation| {
+    let status = route(inner, "get", &task, task_id, |ctx, operation| {
         operation.summary = Some("A task's status".to_owned());
         <Query<StatusQuery> as FromRequestParts<()>>::describe(&mut Spec::operation(
             ctx, operation,
@@ -41,7 +32,7 @@ pub(super) fn operations(path: &str, inner: &Documented) -> (Documented, Vec<Doc
             "The task, with `Retry-After` until it finishes.",
         );
     });
-    let delete = route(inner, "delete", &task, |_, operation| {
+    let delete = route(inner, "delete", &task, task_id, |_, operation| {
         operation.summary = Some("Removes a task".to_owned());
         openapi::set_response(
             operation,
@@ -55,29 +46,35 @@ pub(super) fn operations(path: &str, inner: &Documented) -> (Documented, Vec<Doc
     });
     let result = {
         let inner = inner.clone();
-        route(&inner.clone(), "get", &result, move |ctx, operation| {
-            operation.summary = Some("A task's result".to_owned());
-            // The responses of the endpoint's own handler and its
-            // extractors, which ran with the task.
-            if let Some(responses) = inner.generate(ctx).responses {
-                let kept = operation.responses.get_or_insert_with(Default::default);
-                kept.default = responses.default;
-                kept.responses.extend(responses.responses);
-            }
-            openapi::add_errors(
-                ctx,
-                operation,
-                &[(409, "The task has not finished, or was cancelled.")],
-            );
-            task_errors(ctx, operation);
-        })
+        route(
+            &inner.clone(),
+            "get",
+            &result,
+            task_id,
+            move |ctx, operation| {
+                operation.summary = Some("A task's result".to_owned());
+                // The responses of the endpoint's own handler and its
+                // extractors, which ran with the task.
+                if let Some(responses) = inner.generate(ctx).responses {
+                    let kept = operation.responses.get_or_insert_with(Default::default);
+                    kept.default = responses.default;
+                    kept.responses.extend(responses.responses);
+                }
+                openapi::add_errors(
+                    ctx,
+                    operation,
+                    &[(409, "The task has not finished, or was cancelled.")],
+                );
+                task_errors(ctx, operation);
+            },
+        )
     };
-    let cancel = route(inner, "post", &cancel, |ctx, operation| {
+    let cancel = route(inner, "post", &cancel, task_id, |ctx, operation| {
         operation.summary = Some("Cancels a task".to_owned());
         set_info(ctx, operation, 200, "The cancelled task.");
         openapi::add_errors(ctx, operation, &[(409, "The task has already finished.")]);
     });
-    let retry = route(inner, "post", &retry, |ctx, operation| {
+    let retry = route(inner, "post", &retry, task_id, |ctx, operation| {
         operation.summary = Some("Retries a task".to_owned());
         set_info(
             ctx,
@@ -196,9 +193,11 @@ fn route(
     inner: &Documented,
     method: &'static str,
     path: &str,
+    task_id: &str,
     build: impl Fn(&mut GenContext, &mut Operation) + Send + Sync + 'static,
 ) -> Documented {
     let inner = inner.clone();
+    let task_id = task_id.to_owned();
     Documented::new(method, path, move |ctx| {
         let mut inner = inner.generate(ctx);
         let parameters = inner
@@ -219,9 +218,30 @@ fn route(
         // Not the task's id, which the endpoint does not read.
         operation.extensions.insert(
             openapi::PATH_NOT_UNNAMED.to_owned(),
-            serde_json::json!(["task_id"]),
+            serde_json::json!([task_id]),
         );
-        <Path<TaskId> as FromRequestParts<()>>::describe(&mut Spec::operation(ctx, &mut operation));
+        operation
+            .parameters
+            .push(ReferenceOr::Item(Parameter::Path {
+                parameter_data: ParameterData {
+                    name: task_id.clone(),
+                    description: Some(
+                        "The task's id, from the `Location` its endpoint answered with.".to_owned(),
+                    ),
+                    required: true,
+                    deprecated: None,
+                    format: ParameterSchemaOrContent::Schema(SchemaObject {
+                        json_schema: schemars::json_schema!({"type": "string"}),
+                        example: None,
+                        external_docs: None,
+                    }),
+                    example: None,
+                    examples: std::iter::empty().collect(),
+                    explode: None,
+                    extensions: std::iter::empty().collect(),
+                },
+                style: aide::openapi::PathStyle::Simple,
+            }));
         build(ctx, &mut operation);
         openapi::add_errors(
             ctx,

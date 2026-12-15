@@ -242,8 +242,27 @@ where
         .map(|timeout| timeout.0)
         .or_else(|| tasks.run_timeout());
 
+    // Waited for while the task is pending, not running: the models its route
+    // uses, while they load, as when the application starts.
+    let ready = request
+        .extensions()
+        .get::<crate::model::Registry>()
+        .map(|registry| {
+            registry.ready_for(
+                request
+                    .extensions()
+                    .get::<MatchedPath>()
+                    .map_or("", MatchedPath::as_str),
+            )
+        });
+    let ready = async move {
+        if let Some(ready) = ready {
+            ready.await;
+        }
+    };
+
     if let Some(Resume(id)) = request.extensions_mut().remove::<Resume>() {
-        tasks.schedule(id, timeout, move || run(handler, request, state));
+        tasks.schedule(id, timeout, ready, move || run(handler, request, state));
         let mut response = StatusCode::ACCEPTED.into_response();
         response.extensions_mut().insert(Resumed);
         return Ok(response);
@@ -290,7 +309,9 @@ where
         .await
         .map_err(IntoResponse::into_response)?;
     if submitted.is_new {
-        tasks.schedule(submitted.id, timeout, move || run(handler, request, state));
+        tasks.schedule(submitted.id, timeout, ready, move || {
+            run(handler, request, state)
+        });
     }
 
     let mut info = submitted.info;
@@ -413,11 +434,27 @@ where
 /// The paths of the task routes of the endpoint at `path`: a task's, its
 /// result's, and its cancel and retry actions'.
 fn route_paths(path: &str) -> [String; 4] {
-    let task = format!("{}{TASKS}/{{{TASK_ID}}}", base(path));
+    let task = format!("{}{TASKS}/{{{}}}", base(path), task_id(path));
     let result = format!("{task}/result");
     let cancel = format!("{task}/cancel");
     let retry = format!("{task}/retry");
     [task, result, cancel, retry]
+}
+
+/// The name of the task's id in the task routes of the endpoint at `path`:
+/// `task_id`, or, if its path captures one, the first of `task_id_2`, ...
+/// it does not. The routes read the id by its place, not its name.
+fn task_id(path: &str) -> String {
+    let captures = |name: &str| {
+        path.contains(&format!("{{{name}}}")) || path.contains(&format!("{{*{name}}}"))
+    };
+    let mut name = TASK_ID.to_owned();
+    let mut number = 2;
+    while captures(&name) {
+        name = format!("{TASK_ID}_{number}");
+        number += 1;
+    }
+    name
 }
 
 /// A path without a trailing slash, or `/` for the root.

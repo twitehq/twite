@@ -78,8 +78,9 @@ use crate::sealed::Sealed;
 /// `twite.model.generation` metric alone, which a failed replacement that
 /// loads the previous settings again moves on too. For long loads, make the
 /// admin route a [task](crate::task), whose status says how it went; but
-/// canceling or deleting the task stops its handler, not the swap, which may
-/// still finish.
+/// canceling or deleting the task, or its running out of time, stops its
+/// handler, not the swap, which may still finish: give such a task no
+/// timeout, or one long enough for the swap.
 ///
 /// They do not keep the application: once it is dropped, every method fails,
 /// as with one not built.
@@ -618,15 +619,22 @@ mod tests {
         use crate::batch::{Fixed, batch};
         use crate::task::{Tasks, task};
 
+        /// Uses no model.
+        async fn plain() -> Json<&'static str> {
+            Json("plain")
+        }
+
         Router::new()
             .route("/version", version)
             .route("/task", task(version))
+            .route("/plain", task(plain))
             .route(
                 "/batched",
                 batch(batched).schedule(Fixed::new(Duration::from_millis(100))),
             )
             .model::<Weights>()
-            .tasks(Tasks::new())
+            // One slot, which a task waiting for its model does not take.
+            .tasks(Tasks::new().max_running(1))
     }
 
     #[tokio::test(start_paused = true)]
@@ -640,10 +648,21 @@ mod tests {
         // Accepted, a task runs once the model has loaded.
         let reply = send(&app, request(Method::POST, "/task", None)).await;
         assert_eq!(reply.status, StatusCode::ACCEPTED);
-        let task = reply.headers[axum::http::header::LOCATION]
-            .to_str()
-            .unwrap()
-            .to_owned();
+        let location = |reply: &testing::Reply| {
+            reply.headers[axum::http::header::LOCATION]
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        let task = location(&reply);
+        // Pending while it waits, not taking the one slot from another.
+        let reply = send(&app, request(Method::POST, "/plain", None)).await;
+        let plain = location(&reply);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let reply = testing::get(&app, &format!("{plain}/result")).await;
+        assert_eq!(reply.body, "plain");
+        assert_eq!(testing::get(&app, &task).await.body["status"], "pending");
+
         tokio::time::sleep(Duration::from_secs(2)).await;
         let reply = testing::get(&app, &format!("{task}/result")).await;
         assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
@@ -670,6 +689,46 @@ mod tests {
         assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
         assert_eq!(reply.body, json!([7, 2, 2]), "run on the next instance");
         assert_eq!(replacing.await.unwrap().unwrap().generation, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_no_caller_waits_for_does_not_run() {
+        use crate::batch::{Batch, Fixed, batch};
+
+        /// The batches run.
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+
+        async fn counted(_: Model<Weights>, Batch(inputs): Batch<Json<u32>>) -> Batch<Json<u32>> {
+            RAN.fetch_add(1, Ordering::SeqCst);
+            inputs.into_iter().collect()
+        }
+
+        let router = Router::new()
+            .route(
+                "/counted",
+                batch(counted)
+                    .schedule(Fixed::new(Duration::from_millis(100)))
+                    .limits(Limits::new().timeout(Duration::from_millis(300))),
+            )
+            .model::<Weights>();
+        let models = router.models();
+        let app = axum::Router::from(router);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        // Queued, then waiting for the model the replacement loads, past its
+        // caller's time.
+        let queued = tokio::spawn({
+            let app = app.clone();
+            async move { send(&app, request(Method::POST, "/counted", Some("7"))).await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let replacing =
+            tokio::spawn(async move { models.replace_with::<Weights>(settings(2)).await });
+
+        assert_eq!(queued.await.unwrap().status, StatusCode::GATEWAY_TIMEOUT);
+        replacing.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(RAN.load(Ordering::SeqCst), 0, "no caller waited for it");
     }
 
     #[tokio::test(start_paused = true)]

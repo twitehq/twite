@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use jiff::{SignedDuration, Timestamp};
 use metrics::{counter, gauge, histogram};
 use tokio::sync::{Semaphore, watch};
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::task::AbortHandle;
 use tokio::time::Instant;
 use tower::ServiceExt as _;
 use twite_core::{Error, Result};
@@ -31,6 +31,7 @@ use super::store::{
     TaskUpdate,
 };
 use super::{Resume, Resumed};
+use crate::abort::AbortOnDrop;
 use crate::config::{ConfigError, LoadedConfig, TasksConfig};
 use crate::{endpoint, telemetry};
 
@@ -495,10 +496,15 @@ impl Tasks {
         }
     }
 
-    /// Runs a pending task in the background once a slot is free, for at
-    /// most `timeout`.
-    pub(super) fn schedule<F, Fut>(&self, id: Uuid, timeout: Option<Duration>, run: F)
-    where
+    /// Runs a pending task in the background once `ready`, such as once the
+    /// models it uses loaded, and a slot is free, for at most `timeout`.
+    pub(super) fn schedule<F, Fut>(
+        &self,
+        id: Uuid,
+        timeout: Option<Duration>,
+        ready: impl Future<Output = ()> + Send + 'static,
+        run: F,
+    ) where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Response> + Send + 'static,
     {
@@ -507,6 +513,8 @@ impl Tasks {
         // it is added.
         let mut handles = self.handles();
         let task = tokio::spawn(async move {
+            // Pending meanwhile: one stopped then runs again on recovery.
+            ready.await;
             tasks.run(id, timeout, run).await;
             tasks.handles().remove(&id);
         });
@@ -550,8 +558,8 @@ impl Tasks {
         // one when the task is cancelled, and when it runs out of time.
         let mut handler = AbortOnDrop(tokio::spawn(run()));
         let outcome = match timeout {
-            Some(timeout) => tokio::time::timeout(timeout, &mut handler.0).await.ok(),
-            None => Some((&mut handler.0).await),
+            Some(timeout) => tokio::time::timeout(timeout, &mut handler).await.ok(),
+            None => Some((&mut handler).await),
         };
         let stored = match outcome {
             Some(Ok(response)) => self.buffer(response).await,
@@ -815,15 +823,6 @@ pub(super) fn not_set_up() -> Error {
         "tasks are not set up: convert the `twite::Router` into the application, or add \
          `Extension(Tasks)` to the router",
     )
-}
-
-/// Aborts a task when dropped, so stopping a task stops its handler too.
-struct AbortOnDrop<T>(JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 /// The [`TASK_ACTIVE`](telemetry::TASK_ACTIVE) gauge for a route and status.

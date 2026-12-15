@@ -4,6 +4,7 @@
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -17,11 +18,20 @@ use super::{Load, ModelHandle, ModelId, name};
 /// type.
 trait Started: Check {
     fn as_any(&self) -> &dyn Any;
+
+    /// Waits until the model is not loading.
+    fn ready(self: Arc<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 }
 
 impl<M: Load> Started for ModelHandle<M> {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn ready(self: Arc<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let _ = ModelHandle::ready(&self).await;
+        })
     }
 }
 
@@ -159,6 +169,8 @@ pub struct Registry {
     /// How long a replacement waits for the requests still running on an
     /// instance: the application's request timeout.
     drain: Duration,
+    /// The models each route uses, by its path.
+    routes: Arc<HashMap<String, Vec<TypeId>>>,
 }
 
 impl Default for Registry {
@@ -167,6 +179,7 @@ impl Default for Registry {
             handles: Arc::default(),
             batchers: Arc::default(),
             drain: crate::config::ServerConfig::DEFAULT_TIMEOUT,
+            routes: Arc::default(),
         }
     }
 }
@@ -184,6 +197,7 @@ pub struct WeakRegistry {
     handles: Weak<HashMap<TypeId, Arc<dyn Started>>>,
     batchers: Weak<Mutex<HashMap<usize, Batcher>>>,
     drain: Duration,
+    routes: Arc<HashMap<String, Vec<TypeId>>>,
 }
 
 impl WeakRegistry {
@@ -193,6 +207,7 @@ impl WeakRegistry {
             handles: self.handles.upgrade()?,
             batchers: self.batchers.upgrade()?,
             drain: self.drain,
+            routes: Arc::clone(&self.routes),
         })
     }
 }
@@ -211,12 +226,43 @@ impl Registry {
         Self { drain, ..self }
     }
 
+    /// The registry, knowing the models each route uses: `uses`, by path.
+    pub(crate) fn with_routes(self, uses: &[(String, ModelId)]) -> Self {
+        let mut routes: HashMap<String, Vec<TypeId>> = HashMap::new();
+        for (path, model) in uses {
+            routes.entry(path.clone()).or_default().push(model.id);
+        }
+        Self {
+            routes: Arc::new(routes),
+            ..self
+        }
+    }
+
+    /// Waits until none of the models the route at `path` uses is loading:
+    /// what a task waits for before it runs. Holds the models, not the
+    /// registry, meanwhile.
+    pub(crate) fn ready_for(&self, path: &str) -> impl Future<Output = ()> + Send + use<> {
+        let models: Vec<Arc<dyn Started>> = self
+            .routes
+            .get(path)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.handles.get(id).cloned())
+            .collect();
+        async move {
+            for model in models {
+                model.ready().await;
+            }
+        }
+    }
+
     /// A registry that does not keep this one's models.
     pub(crate) fn downgrade(&self) -> WeakRegistry {
         WeakRegistry {
             handles: Arc::downgrade(&self.handles),
             batchers: Arc::downgrade(&self.batchers),
             drain: self.drain,
+            routes: Arc::clone(&self.routes),
         }
     }
 

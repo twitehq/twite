@@ -148,8 +148,10 @@ and this project adheres to
     where memory does not hold two instances, drain the current one within
     the request timeout (`model_still_in_use` if it does not drain, and it
     serves on), free it, then load the next, answering new requests `503`
-    meanwhile, while work already accepted (tasks, queued or recovered at
-    start-up, and requests already in a batch) waits for the model; a
+    meanwhile, while work already accepted waits for the model: a task,
+    queued or recovered at start-up, stays pending, holding no slot, until
+    the models its route uses loaded, and a request already in a batch waits
+    within its time (a batch no caller waits for does not run); a
     failed load brings the previous settings back. A replacement also
     waits for instances earlier reloads swapped out, which requests may still
     hold, until their destructors finish, and is refused

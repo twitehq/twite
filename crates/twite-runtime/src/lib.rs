@@ -2,6 +2,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![doc = include_str!("../README.md")]
 
+mod abort;
 pub mod batch;
 pub mod config;
 pub mod endpoint;

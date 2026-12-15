@@ -545,7 +545,9 @@ impl Router {
         let tasks = app.tasks.unwrap_or_default();
         let (registry, checks) =
             model::start_all(&app.registrations, &app.source.unwrap_or_default());
-        let registry = registry.drain_within(defaults.timeout);
+        let registry = registry
+            .drain_within(defaults.timeout)
+            .with_routes(&used_models);
         app.models.set(&registry);
         if let Some(health) = &app.health {
             // Set only here, once: the router is built once.

@@ -542,6 +542,10 @@ where
         }))
     }
 
+    fn admit(registry: &Registry) -> Result<(), Error> {
+        Model::<M>::from_registry(Some(registry)).map(drop)
+    }
+
     fn describe(spec: &mut Spec<'_>) {
         spec.uses::<M>();
     }
