@@ -1549,7 +1549,8 @@ mod tests {
         async fn slow() {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
-        let head: axum::Router = axum::Router::new().route("/openapi.json", axum::routing::head(slow));
+        let head: axum::Router =
+            axum::Router::new().route("/openapi.json", axum::routing::head(slow));
         let app: axum::Router = Router::new()
             .merge(head)
             .limits(crate::endpoint::Limits::new().timeout(std::time::Duration::from_secs(1)))
@@ -1561,7 +1562,10 @@ mod tests {
             testing::send(&app, head).await.status,
             StatusCode::GATEWAY_TIMEOUT
         );
-        assert_eq!(testing::get(&app, "/openapi.json").await.status, StatusCode::OK);
+        assert_eq!(
+            testing::get(&app, "/openapi.json").await.status,
+            StatusCode::OK
+        );
     }
 
     #[test]

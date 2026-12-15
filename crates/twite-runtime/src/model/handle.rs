@@ -331,7 +331,12 @@ impl<M: Load> Slot<M> {
     /// failure leaves `current` serving. Gives the new generation.
     async fn overlap(&self, current: Option<Loaded<M>>, config: M::Config) -> Result<u64> {
         let settings = config.clone();
-        let model = load(self, current.as_ref().map(|current| &current.model.model), config).await?;
+        let model = load(
+            self,
+            current.as_ref().map(|current| &current.model.model),
+            config,
+        )
+        .await?;
         let generation = self.install(model, settings);
         if let Some(previous) = current {
             self.retire(previous);
