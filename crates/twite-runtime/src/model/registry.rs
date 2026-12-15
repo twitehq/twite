@@ -147,8 +147,11 @@ pub(crate) fn start_all(
 
 /// The models of an application, by type, and the batchers of its batch
 /// endpoints, which it owns: dropping the application frees them.
+///
+/// Public, in a private module, as the hidden methods of batch functions take
+/// it.
 #[derive(Clone)]
-pub(crate) struct Registry {
+pub struct Registry {
     handles: Arc<HashMap<TypeId, Arc<dyn Started>>>,
     /// The batchers, by endpoint, each a `Batcher` of its endpoint's types,
     /// in a cell of its own, which starts it without holding the map.

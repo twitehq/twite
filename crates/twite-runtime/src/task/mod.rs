@@ -309,11 +309,13 @@ where
     Ok(accepted(&path, info))
 }
 
-/// Runs the endpoint's handler on a task's request.
-async fn run<S>(handler: MethodRouter<S>, request: Request, state: S) -> Response
+/// Runs the endpoint's handler on a task's request: accepted, so the models
+/// it uses are waited for while they load.
+async fn run<S>(handler: MethodRouter<S>, mut request: Request, state: S) -> Response
 where
     S: Clone + Send + Sync + 'static,
 {
+    request.extensions_mut().insert(crate::model::Accepted);
     let Ok(response) = handler.with_state::<()>(state).oneshot(request).await;
     response
 }

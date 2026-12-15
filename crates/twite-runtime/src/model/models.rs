@@ -73,10 +73,13 @@ use crate::sealed::Sealed;
 ///
 /// A swap runs to its end even if its caller goes away: an admin request
 /// that times out, `504`, while the model loads leaves the swap running, and
-/// its outcome unknown to the client. Check the generation serving, such as
-/// in the logs or the `twite.model.generation` metric, before trying again;
-/// or, for long loads, make the admin route a [task](crate::task), whose
-/// status says how it went.
+/// its outcome unknown to the client. Check how it went in the logs, or the
+/// [settings](Self::settings) serving, before trying again: not the
+/// `twite.model.generation` metric alone, which a failed replacement that
+/// loads the previous settings again moves on too. For long loads, make the
+/// admin route a [task](crate::task), whose status says how it went; but
+/// canceling or deleting the task stops its handler, not the swap, which may
+/// still finish.
 ///
 /// They do not keep the application: once it is dropped, every method fails,
 /// as with one not built.
@@ -597,6 +600,76 @@ mod tests {
         assert_eq!(reply.body["model"], "weights");
         assert_eq!(reply.body["generation"], 2);
         assert_eq!(version_of(&app).await, json!([7, 2, true]));
+    }
+
+    /// Answers each number with the version and generation it ran on.
+    async fn batched(
+        model: Model<Weights>,
+        crate::batch::Batch(inputs): crate::batch::Batch<Json<u32>>,
+    ) -> crate::batch::Batch<Json<(u32, u32, u64)>> {
+        inputs
+            .into_iter()
+            .map(|Json(n)| Json((n, model.version, model.generation())))
+            .collect()
+    }
+
+    /// An application with a task and a batch endpoint using the model.
+    fn accepting() -> Router {
+        use crate::batch::{Fixed, batch};
+        use crate::task::{Tasks, task};
+
+        Router::new()
+            .route("/version", version)
+            .route("/task", task(version))
+            .route(
+                "/batched",
+                batch(batched).schedule(Fixed::new(Duration::from_millis(100))),
+            )
+            .model::<Weights>()
+            .tasks(Tasks::new())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_requests_are_refused_while_loading_but_a_task_waits() {
+        let app = axum::Router::from(accepting());
+
+        for path in ["/version", "/batched"] {
+            let reply = send(&app, request(Method::POST, path, Some("1"))).await;
+            assert_eq!(reply.body["code"], MODEL_LOADING, "{path}");
+        }
+        // Accepted, a task runs once the model has loaded.
+        let reply = send(&app, request(Method::POST, "/task", None)).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED);
+        let task = reply.headers[axum::http::header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let reply = testing::get(&app, &format!("{task}/result")).await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert_eq!(reply.body, json!([1, 1, false]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_batch_waits_for_its_model_to_be_replaced() {
+        let router = accepting();
+        let models = router.models();
+        let app = axum::Router::from(router);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        // Queued, to run in 100 ms, when the replacement has begun.
+        let queued = tokio::spawn({
+            let app = app.clone();
+            async move { send(&app, request(Method::POST, "/batched", Some("7"))).await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let replacing =
+            tokio::spawn(async move { models.replace_with::<Weights>(settings(2)).await });
+
+        let reply = queued.await.unwrap();
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert_eq!(reply.body, json!([7, 2, 2]), "run on the next instance");
+        assert_eq!(replacing.await.unwrap().unwrap().generation, 2);
     }
 
     #[tokio::test(start_paused = true)]

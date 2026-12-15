@@ -22,7 +22,7 @@ use super::schedule::{Adaptive, Fixed, Schedule, ScheduleExt as _, WarmUp};
 use crate::config::RouterConfig;
 use crate::endpoint::{Endpoint, EndpointRoutes, IntoEndpoint};
 use crate::extract::{FromRequest, Model, State};
-use crate::model::{Load, Registry, WeakRegistry};
+use crate::model::{Accepted, Load, Registry, WeakRegistry};
 use crate::openapi::{self};
 use crate::response::IntoResponse;
 use crate::sealed::Spec;
@@ -322,6 +322,13 @@ where
                 let error = Error::internal("the application's registry is not set up");
                 return axum::response::IntoResponse::into_response(error);
             };
+            // A new request is refused while a model the batch uses loads, as
+            // at any endpoint; once queued, it waits for the model.
+            if extensions.get::<Accepted>().is_none()
+                && let Err(error) = F::admit(registry)
+            {
+                return axum::response::IntoResponse::into_response(error);
+            }
             let mut batcher = self.0.batcher(&state, registry, route, config);
             let input = match F::Input::from_request(request, &state).await {
                 Ok(input) => input,
@@ -362,6 +369,14 @@ pub trait BatchFn<T, S>: Clone + Send + Sync + 'static {
     #[doc(hidden)]
     fn describe(spec: &mut Spec<'_>) {
         let _ = spec;
+    }
+
+    /// Whether a new request may join a batch: not while a model it uses
+    /// loads, or failed.
+    #[doc(hidden)]
+    fn admit(registry: &Registry) -> Result<(), Error> {
+        let _ = registry;
+        Ok(())
     }
 }
 
@@ -483,14 +498,18 @@ where
     ) -> Batcher<In, R::Item> {
         layer.layer(tower::service_fn(move |inputs: Vec<In>| {
             let function = self.clone();
-            // A model still loading fails the whole batch.
-            let model = Model::<M>::from_registry(registry.upgrade().as_ref());
-            async move { Ok::<_, Error>(function(model?, Batch(inputs)).await) }
+            // Its requests were accepted: a model loading is waited for.
+            let model = Model::<M>::when_ready(registry.upgrade().as_ref());
+            async move { Ok::<_, Error>(function(model.await?, Batch(inputs)).await) }
         }))
     }
 
     fn describe(spec: &mut Spec<'_>) {
         spec.uses::<M>();
+    }
+
+    fn admit(registry: &Registry) -> Result<(), Error> {
+        Model::<M>::from_registry(Some(registry)).map(drop)
     }
 }
 
@@ -513,9 +532,13 @@ where
         layer: BatchLayer<In, R::Item>,
     ) -> Batcher<In, R::Item> {
         let function = self.0;
-        layer.layer(blocking(move |inputs: Vec<In>| {
-            Model::<M>::from_registry(registry.upgrade().as_ref())
-                .map(|model| function(model, Batch(inputs)))
+        let worker =
+            blocking(move |(model, inputs): (Model<M>, Vec<In>)| function(model, Batch(inputs)));
+        layer.layer(tower::service_fn(move |inputs: Vec<In>| {
+            let mut worker = worker.clone();
+            // Its requests were accepted: a model loading is waited for.
+            let model = Model::<M>::when_ready(registry.upgrade().as_ref());
+            async move { worker.call((model.await?, inputs)).await }
         }))
     }
 

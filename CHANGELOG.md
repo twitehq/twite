@@ -147,7 +147,9 @@ and this project adheres to
     (`409 model_reloading`). `replace::<M>()` and `replace_with::<M>(settings)`,
     where memory does not hold two instances, drain the current one within
     the request timeout (`model_still_in_use` if it does not drain, and it
-    serves on), free it, then load the next, answering `503` meanwhile; a
+    serves on), free it, then load the next, answering new requests `503`
+    meanwhile, while work already accepted (tasks, queued or recovered at
+    start-up, and requests already in a batch) waits for the model; a
     failed load brings the previous settings back. A replacement also
     waits for instances earlier reloads swapped out, which requests may still
     hold, until their destructors finish, and is refused

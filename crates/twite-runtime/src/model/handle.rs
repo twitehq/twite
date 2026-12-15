@@ -41,6 +41,7 @@ impl<M: Load> Inner<M> {
             State::Loading | State::Failed => 0,
         };
         self.state = state;
+        self.changed.notify_waiters();
         #[expect(
             clippy::cast_precision_loss,
             reason = "generations stay far below 2^52"
@@ -60,6 +61,8 @@ struct Inner<M: Load> {
     /// The latest load's number, which its guard checks it still is: a
     /// failed load and a recovery after it share their generation.
     attempt: u64,
+    /// Woken on each change of state, for [`ModelHandle::ready`].
+    changed: Arc<tokio::sync::Notify>,
 }
 
 /// How a model's loading went.
@@ -67,6 +70,21 @@ enum State<M> {
     Loading,
     Loaded(Loaded<M>),
     Failed,
+}
+
+impl<M: Load> State<M> {
+    /// The loaded instance, or the error for requests while there is none.
+    fn loaded(&self) -> Result<Loaded<M>> {
+        match self {
+            Self::Loaded(loaded) => Ok(loaded.clone()),
+            Self::Loading => Err(loading::<M>()),
+            Self::Failed => Err(Error::new(
+                ErrorKind::Internal,
+                format!("The model `{}` failed to load.", name::<M>()),
+            )
+            .with_code(MODEL_FAILED)),
+        }
+    }
 }
 
 /// A loaded instance of a model, and which one it is.
@@ -168,6 +186,7 @@ impl<M: Load> ModelHandle<M> {
                     settings: config.clone(),
                     generation: 0,
                     attempt: 0,
+                    changed: Arc::default(),
                 }),
                 reloading: tokio::sync::Mutex::new(()),
                 retiring: Mutex::default(),
@@ -199,14 +218,25 @@ impl<M: Load> ModelHandle<M> {
 
     /// The loaded instance, or the error for requests while there is none.
     pub(crate) fn loaded(&self) -> Result<Loaded<M>> {
-        match &self.slot.read().state {
-            State::Loaded(loaded) => Ok(loaded.clone()),
-            State::Loading => Err(loading::<M>()),
-            State::Failed => Err(Error::new(
-                ErrorKind::Internal,
-                format!("The model `{}` failed to load.", name::<M>()),
-            )
-            .with_code(MODEL_FAILED)),
+        self.slot.read().state.loaded()
+    }
+
+    /// The loaded instance, once the model is not loading: what work already
+    /// accepted waits for, such as a task's. The error if it failed.
+    pub(crate) async fn ready(&self) -> Result<Loaded<M>> {
+        loop {
+            let changed = Arc::clone(&self.slot.read().changed);
+            let notified = changed.notified();
+            let mut notified = std::pin::pin!(notified);
+            // Before reading the state, so a change after it wakes this.
+            notified.as_mut().enable();
+            {
+                let inner = self.slot.read();
+                if !matches!(inner.state, State::Loading) {
+                    return inner.state.loaded();
+                }
+            }
+            notified.await;
         }
     }
 
@@ -432,9 +462,38 @@ impl<M: Load> Slot<M> {
             Ok(model) => return Ok(self.install(model, settings)),
             Err(error) => error,
         };
-        if !serving {
+        if serving {
+            self.roll_back(deadline, drain).await;
+        } else {
             self.write().set(State::Failed);
-            return Err(error);
+        }
+        Err(error)
+    }
+
+    /// After the next instance failed to load in place of the previous one,
+    /// loads the previous settings again: once the instance rejected, if any,
+    /// is freed in time, not over its memory. Fails the model otherwise.
+    async fn roll_back(&self, deadline: Option<tokio::time::Instant>, drain: Duration) {
+        let rejected = if freed(&self.retiring(), deadline).await {
+            self.not_freed()
+        } else {
+            Some(Error::new(
+                ErrorKind::Internal,
+                format!(
+                    "The model `{}` rejected was still being freed after {}s.",
+                    name::<M>(),
+                    drain.as_secs()
+                ),
+            ))
+        };
+        if let Some(rejected) = rejected {
+            tracing::error!(
+                model = name::<M>(),
+                error = &rejected as &dyn std::error::Error,
+                "the previous settings are not loaded again; the model is failed"
+            );
+            self.write().set(State::Failed);
+            return;
         }
         let previous = self.read().settings.clone();
         match load(self, None, previous.clone()).await {
@@ -454,7 +513,6 @@ impl<M: Load> Slot<M> {
                 self.write().set(State::Failed);
             }
         }
-        Err(error)
     }
 
     /// Frees a swapped-out instance once the requests still running on it
@@ -526,11 +584,12 @@ async fn load<M: Load>(slot: &Slot<M>, current: Option<&M>, config: M::Config) -
         // Caught here, so that the candidate is freed as on an error.
         let warmed = caught(AssertUnwindSafe(model.warm_up())).await;
         if let Err(error) = warmed {
-            // Recorded, so that a recovery waits for it even if this stops,
-            // and freed on a blocking thread, as a retired one is.
+            // Freed on a blocking thread, as a retired one is, and recorded:
+            // a replacement or recovery waits for it, within its time, and
+            // is refused if its destructor panicked.
             let rejected = Instance::new(model);
             slot.record_retiring(&rejected);
-            let _ = tokio::task::spawn_blocking(move || drop(rejected)).await;
+            drop(tokio::task::spawn_blocking(move || drop(rejected)));
             return Err(error);
         }
         Ok(model)
@@ -894,6 +953,7 @@ mod tests {
             settings: EchoConfig { text: None },
             generation: 0,
             attempt: 0,
+            changed: std::sync::Arc::default(),
         };
         let loaded = |generation| {
             State::Loaded(Loaded {
@@ -953,7 +1013,13 @@ mod tests {
         while !matches!(handle.slot.read().state, State::Failed) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let freed_on = FREED_ON.lock().unwrap().expect("the candidate is freed");
+        // Freed apart from the load, which does not wait for it.
+        let freed_on = loop {
+            if let Some(freed_on) = *FREED_ON.lock().unwrap() {
+                break freed_on;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
         assert_ne!(freed_on, std::thread::current().id(), "freed aside");
         // Recorded, for a recovery to wait for, and freed.
         let recorded = handle.slot.retiring.lock().unwrap().clone();
@@ -1116,6 +1182,75 @@ mod tests {
         let refused = handle.swap(None, Swap::Replace, None, drain).await;
         assert_eq!(refused.unwrap_err().code(), super::MODEL_NOT_FREED, "kept");
     }
+
+    /// A model whose first instance serves, and whose second fails to warm
+    /// up and then frees as `free` says: the previous settings load again
+    /// only once it freed its instance, in time.
+    macro_rules! rejected_candidate {
+        ($test:ident, $name:literal, $free:expr) => {
+            #[tokio::test]
+            async fn $test() {
+                use std::sync::atomic::AtomicUsize;
+
+                /// The instances loaded.
+                static LOADED: AtomicUsize = AtomicUsize::new(0);
+
+                struct Rejected(usize);
+
+                impl Drop for Rejected {
+                    fn drop(&mut self) {
+                        if self.0 == 2 {
+                            $free;
+                        }
+                    }
+                }
+
+                crate::testing::model_settings!(RejectedConfig = $name);
+
+                impl Load for Rejected {
+                    type Config = RejectedConfig;
+
+                    fn load(_: RejectedConfig) -> impl Future<Output = Result<Self>> + Send {
+                        let number = LOADED.fetch_add(1, Ordering::SeqCst) + 1;
+                        std::future::ready(Ok(Self(number)))
+                    }
+
+                    fn warm_up(&self) -> impl Future<Output = Result<()>> + Send {
+                        std::future::ready(if self.0 == 2 {
+                            Err(Error::internal(std::io::Error::other("cold")))
+                        } else {
+                            Ok(())
+                        })
+                    }
+                }
+
+                let handle = ModelHandle::<Rejected>::start(RejectedConfig {});
+                while handle.loaded().is_err() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let drain = Duration::from_millis(200);
+                let error = handle
+                    .swap(None, Swap::Replace, None, drain)
+                    .await
+                    .unwrap_err();
+                assert!(format!("{error:?}").contains("cold"), "{error:?}");
+                assert!(matches!(handle.slot.read().state, State::Failed));
+                assert_eq!(LOADED.load(Ordering::SeqCst), 2, "no third instance");
+            }
+        };
+    }
+
+    rejected_candidate!(
+        a_rejected_candidate_still_freeing_stops_the_rollback,
+        "rejected-blocking",
+        std::thread::sleep(Duration::from_secs(1))
+    );
+
+    rejected_candidate!(
+        a_rejected_candidate_not_freed_stops_the_rollback,
+        "rejected-panicking",
+        panic!("broken destructor")
+    );
 
     #[tokio::test]
     async fn a_retiring_instance_is_freed_once_its_destructor_is_done() {

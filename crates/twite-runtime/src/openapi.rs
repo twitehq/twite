@@ -1040,6 +1040,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_enum_in_a_path_documents_its_values() {
+        /// How to run.
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        enum Mode {
+            /// Quickly.
+            Fast,
+            /// Carefully.
+            Slow,
+        }
+
+        async fn run(_: Path<Mode>) {}
+
+        let app: axum::Router = Router::new()
+            .route("/run/{mode}", run)
+            .openapi(OpenApi::new("enums", "1.0.0"))
+            .into();
+        let document = testing::get(&app, "/openapi.json").await.body;
+
+        // The variants, not any string.
+        let mode = &document["paths"]["/run/{mode}"]["post"]["parameters"][0];
+        let reference = mode["schema"]["$ref"].as_str().unwrap();
+        let name = reference.rsplit('/').next().unwrap();
+        assert!(
+            document["components"]["schemas"][name]["oneOf"].is_array(),
+            "{document}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_query_documents_a_flattened_enums_fields() {
+        /// What to search by.
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        #[serde(tag = "by")]
+        #[expect(dead_code, reason = "only its schema is read")]
+        enum Filter {
+            Name { name: String },
+            Id { id: u32 },
+        }
+
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        #[expect(dead_code, reason = "only its schema is read")]
+        struct Search {
+            limit: Option<u32>,
+            #[serde(flatten)]
+            filter: Filter,
+        }
+
+        async fn search(_: Query<Search>) {}
+
+        let app: axum::Router = Router::new()
+            .route("/search", search)
+            .openapi(OpenApi::new("enums", "1.0.0"))
+            .into();
+        let document = testing::get(&app, "/openapi.json").await.body;
+
+        // Every field a query carries: the tag always, a variant's not.
+        let parameters = &document["paths"]["/search"]["post"]["parameters"];
+        let mut fields: Vec<(&str, bool)> = parameters
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|parameter| parameter["in"] == "query")
+            .map(|parameter| {
+                let name = parameter["name"].as_str().unwrap();
+                (name, parameter["required"] == true)
+            })
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                ("by", true),
+                ("id", false),
+                ("limit", false),
+                ("name", false)
+            ]
+        );
+        let by = parameters
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|parameter| parameter["name"] == "by")
+            .unwrap();
+        assert_eq!(
+            by["schema"]["anyOf"].as_array().map(Vec::len),
+            Some(2),
+            "{by}"
+        );
+    }
+
+    #[tokio::test]
     async fn path_parameters_follow_the_routes_captures() {
         #[derive(Deserialize, JsonSchema)]
         struct Item {

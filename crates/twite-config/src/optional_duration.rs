@@ -1,4 +1,19 @@
 //! [`duration`](crate::duration) for optional settings, `None` when left out.
+//!
+//! A field left out is `None` only with `default` too, as serde asks of a
+//! field with `with`:
+//!
+//! ```
+//! # use serde::Deserialize;
+//! #[derive(Deserialize)]
+//! struct Settings {
+//!     #[serde(default, with = "twite_config::optional_duration")]
+//!     limit: Option<std::time::Duration>,
+//! }
+//!
+//! let settings: Settings = figment::Figment::new().extract().unwrap();
+//! assert!(settings.limit.is_none());
+//! ```
 
 use std::time::Duration;
 

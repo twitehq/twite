@@ -4,7 +4,7 @@
 use std::any::type_name;
 
 use aide::generate::GenContext;
-use aide::openapi::Operation;
+use aide::openapi::{Operation, Parameter, ParameterData, ParameterSchemaOrContent, QueryStyle};
 use aide::operation::{ParamLocation, add_parameters, parameters_from_schema};
 use axum::extract::FromRef;
 use axum::http::request::Parts;
@@ -75,11 +75,7 @@ fn document_path<T: JsonSchema>(ctx: &mut GenContext, operation: &mut Operation)
             _ => each.clone(),
         };
         serde_json::json!({"each": each})
-    } else if resolved.get("type").is_some_and(|kind| kind == "object")
-        || ["allOf", "anyOf", "oneOf"]
-            .iter()
-            .any(|keyword| resolved.get(*keyword).is_some())
-    {
+    } else if is_object(ctx, resolved.as_value()) {
         // An object whose fields are not plain properties, such as a
         // flattened enum's: its values are documented as strings.
         return;
@@ -94,6 +90,170 @@ fn document_path<T: JsonSchema>(ctx: &mut GenContext, operation: &mut Operation)
     operation
         .extensions
         .insert(openapi::PATH_SCHEMAS.to_owned(), schemas);
+}
+
+/// Whether `schema` is an object's, or one of the schemas it composes is,
+/// such as a flattened enum's variant: not a value of its own, as an enum of
+/// unit variants is, whose `oneOf` is of strings.
+fn is_object(ctx: &GenContext, schema: &serde_json::Value) -> bool {
+    let object = |schema: &serde_json::Value| {
+        schema.get("type").is_some_and(|kind| kind == "object")
+            || schema.get("properties").is_some()
+    };
+    object(schema)
+        || ["allOf", "anyOf", "oneOf"]
+            .iter()
+            .filter_map(|keyword| schema.get(*keyword)?.as_array())
+            .flatten()
+            .any(|branch| object(&resolve(ctx, branch)))
+}
+
+/// `schema`, or the one it refers to.
+fn resolve(ctx: &GenContext, schema: &serde_json::Value) -> serde_json::Value {
+    match schemars::Schema::try_from(schema.clone()) {
+        Ok(schema) => ctx.resolve_schema(&schema).as_value().clone(),
+        Err(_) => schema.clone(),
+    }
+}
+
+/// A field a value can have: its schema, and whether every value has it.
+struct Field {
+    schema: serde_json::Value,
+    required: bool,
+}
+
+/// The fields of `schema`, an object's: its properties, and those of the
+/// schemas it composes, such as a flattened enum's variants'. One that only
+/// some of its variants have is not required.
+fn fields(ctx: &GenContext, schema: &serde_json::Value) -> Vec<(String, Field)> {
+    let schema = resolve(ctx, schema);
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let mut fields: Vec<(String, Field)> = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(name, schema)| {
+            let field = Field {
+                schema: schema.clone(),
+                required: required.contains(&name.as_str()),
+            };
+            (name.clone(), field)
+        })
+        .collect();
+    let branches = |keyword: &str| -> Vec<Vec<(String, Field)>> {
+        schema
+            .get(keyword)
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|branch| self::fields(ctx, branch))
+            .collect()
+    };
+    // Every one of `allOf` applies, as the properties do.
+    for branch in branches("allOf") {
+        for (name, field) in branch {
+            add_field(&mut fields, name, field);
+        }
+    }
+    // One or some of `oneOf` and `anyOf`: a field all of them require is.
+    for variants in [branches("oneOf"), branches("anyOf")] {
+        for (name, field) in either(variants) {
+            add_field(&mut fields, name, field);
+        }
+    }
+    fields
+}
+
+/// The fields of one of `variants`: each one's, required if every variant
+/// requires it, of the schemas the variants give it.
+fn either(variants: Vec<Vec<(String, Field)>>) -> Vec<(String, Field)> {
+    let count = variants.len();
+    let mut either: Vec<(String, Vec<serde_json::Value>, usize)> = Vec::new();
+    for variant in variants {
+        for (name, field) in variant {
+            let index = either
+                .iter()
+                .position(|(seen, ..)| *seen == name)
+                .unwrap_or_else(|| {
+                    either.push((name, Vec::new(), 0));
+                    either.len() - 1
+                });
+            let (_, schemas, required) = &mut either[index];
+            if !schemas.contains(&field.schema) {
+                schemas.push(field.schema);
+            }
+            *required += usize::from(field.required);
+        }
+    }
+    either
+        .into_iter()
+        .map(|(name, mut schemas, required)| {
+            let schema = if schemas.len() == 1 {
+                schemas.remove(0)
+            } else {
+                serde_json::json!({"anyOf": schemas})
+            };
+            let field = Field {
+                schema,
+                required: required == count,
+            };
+            (name, field)
+        })
+        .collect()
+}
+
+/// Adds `field` to `fields`, which may have it already: then it must pass
+/// both schemas, and is required if either requires it.
+fn add_field(fields: &mut Vec<(String, Field)>, name: String, field: Field) {
+    match fields.iter_mut().find(|(seen, _)| *seen == name) {
+        Some((_, seen)) => {
+            seen.schema = openapi::both(&seen.schema, &field.schema);
+            seen.required |= field.required;
+        }
+        None => fields.push((name, field)),
+    }
+}
+
+/// The query parameters of `T`: every field a query can carry.
+fn query_parameters<T: JsonSchema>(ctx: &mut GenContext) -> Vec<Parameter> {
+    let schema = ctx.schema.subschema_for::<T>();
+    fields(ctx, schema.as_value())
+        .into_iter()
+        .filter_map(|(name, field)| {
+            let schema = schemars::Schema::try_from(field.schema).ok()?;
+            let description = schema
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            Some(Parameter::Query {
+                parameter_data: ParameterData {
+                    name,
+                    description,
+                    required: field.required,
+                    deprecated: None,
+                    format: ParameterSchemaOrContent::Schema(aide::openapi::SchemaObject {
+                        json_schema: schema,
+                        example: None,
+                        external_docs: None,
+                    }),
+                    example: None,
+                    examples: std::iter::empty().collect(),
+                    explode: None,
+                    extensions: std::iter::empty().collect(),
+                },
+                allow_reserved: false,
+                style: QueryStyle::Form,
+                allow_empty_value: None,
+            })
+        })
+        .collect()
 }
 
 /// The path schemas of two `Path<T>`: in order, or `{"each": schema}`.
@@ -159,8 +319,8 @@ where
 
     fn describe(spec: &mut Spec<'_>) {
         spec.document(|ctx, operation| {
-            let schema = ctx.schema.subschema_for::<T>();
-            let parameters = parameters_from_schema(ctx, schema, ParamLocation::Query);
+            // Its fields, a flattened enum's too.
+            let parameters = query_parameters::<T>(ctx);
             add_parameters(ctx, operation, parameters);
             openapi::add_errors(ctx, operation, &[(400, "The query does not parse.")]);
         });

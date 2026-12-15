@@ -4,10 +4,11 @@ use std::fmt;
 use std::ops::Deref;
 
 use axum::http::request::Parts;
+use futures_util::future::Either;
 use twite_core::{Error, Result};
 
 use super::FromRequestParts;
-use crate::model::{Load, Loaded, Registry};
+use crate::model::{Accepted, Load, Loaded, ModelHandle, Registry};
 use crate::sealed::{Sealed, Spec};
 
 /// A model the application registered, once it is loaded.
@@ -19,7 +20,9 @@ use crate::sealed::{Sealed, Spec};
 /// [`Unavailable`](twite_core::ErrorKind::Unavailable) error with the code
 /// [`MODEL_LOADING`](crate::model::MODEL_LOADING); once it failed to load,
 /// an [`Internal`](twite_core::ErrorKind::Internal) error with the code
-/// [`MODEL_FAILED`](crate::model::MODEL_FAILED). See [models](crate::model).
+/// [`MODEL_FAILED`](crate::model::MODEL_FAILED). A [task](crate::task),
+/// already accepted, waits for it instead, within its time. See
+/// [models](crate::model).
 ///
 /// It keeps the instance it was given for the whole request: a
 /// [reload](crate::model::Models::reload) in the meantime serves the next
@@ -29,16 +32,30 @@ pub struct Model<M>(Loaded<M>);
 impl<M: Load> Model<M> {
     /// The model from the application's registry, if registered and loaded.
     pub(crate) fn from_registry(registry: Option<&Registry>) -> Result<Self> {
-        let handle = registry.and_then(Registry::get::<M>).ok_or_else(|| {
-            // Building the application checks that every endpoint's model
-            // is registered, so this is a model outside of it.
-            Error::internal(format!(
-                "The model `{}` is not registered with `Router::model`.",
-                crate::model::name::<M>()
-            ))
-        })?;
-        handle.loaded().map(Self)
+        handle::<M>(registry)?.loaded().map(Self)
     }
+
+    /// The model from the application's registry, once it is not loading:
+    /// for work already accepted. Holds the model, not the registry, while
+    /// it waits.
+    pub(crate) fn when_ready(
+        registry: Option<&Registry>,
+    ) -> impl Future<Output = Result<Self>> + Send + use<M> {
+        let handle = handle::<M>(registry).cloned();
+        async move { handle?.ready().await.map(Self) }
+    }
+}
+
+/// The handle of `M` in the application's registry.
+fn handle<M: Load>(registry: Option<&Registry>) -> Result<&ModelHandle<M>> {
+    registry.and_then(Registry::get::<M>).ok_or_else(|| {
+        // Building the application checks that every endpoint's model is
+        // registered, so this is a model outside of it.
+        Error::internal(format!(
+            "The model `{}` is not registered with `Router::model`.",
+            crate::model::name::<M>()
+        ))
+    })
 }
 
 impl<M> Model<M> {
@@ -75,14 +92,20 @@ impl<M: Load> fmt::Debug for Model<M> {
 impl<M> Sealed for Model<M> {}
 
 /// The model, while loaded: a `503` while it is still loading, which every
-/// endpoint documents, and a `500` if it failed to load.
+/// endpoint documents, and a `500` if it failed to load. Work already
+/// accepted, a task's, waits for it while it loads.
 impl<M, S> FromRequestParts<S> for Model<M>
 where
     M: Load,
     S: Send + Sync,
 {
     fn from_request_parts(parts: &mut Parts, _: &S) -> impl Future<Output = Result<Self>> + Send {
-        std::future::ready(Self::from_registry(parts.extensions.get::<Registry>()))
+        let registry = parts.extensions.get::<Registry>();
+        if parts.extensions.get::<Accepted>().is_some() {
+            Either::Left(Self::when_ready(registry))
+        } else {
+            Either::Right(std::future::ready(Self::from_registry(registry)))
+        }
     }
 
     fn describe(spec: &mut Spec<'_>) {

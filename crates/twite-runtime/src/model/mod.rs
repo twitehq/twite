@@ -80,6 +80,11 @@
 //! [`MODEL_FAILED`], and the cause is logged once. The
 //! [health probes](crate::Router::health) watch every registered model.
 //!
+//! Work already accepted waits for a model that loads instead: a
+//! [task](crate::task), queued or recovered when the application starts,
+//! within its time, and a request already in a [batch](crate::batch), within
+//! its own. A new request to a batch endpoint is refused, as at any other.
+//!
 //! # Reloading
 //!
 //! [`Models`] swaps a model's weights without downtime: the new instance
@@ -91,9 +96,10 @@
 //!
 //! Where memory does not hold two instances,
 //! [`Models::replace`] drains the current one, frees it, then loads the next,
-//! answering `503` meanwhile. [`Models::reload_if_changed`] and
-//! [`Models::replace_if_changed`] swap only when the settings changed, such
-//! as on `SIGHUP`, which the application handles: twite does not.
+//! answering new requests `503` meanwhile, while accepted work waits.
+//! [`Models::reload_if_changed`] and [`Models::replace_if_changed`] swap only
+//! when the settings changed, such as on `SIGHUP`, which the application
+//! handles: twite does not.
 //!
 //! An endpoint using a model no [`Router::model`](crate::Router::model)
 //! registers is a mistake building the application reports, by panicking,
@@ -132,6 +138,12 @@ mod registry;
 pub(crate) use self::handle::{Loaded, ModelHandle, Swap};
 pub use self::models::{Models, Reloaded};
 pub(crate) use self::registry::{Registration, Registry, WeakRegistry, start_all};
+
+/// The extension of a request for work already accepted, such as a task's:
+/// the models it uses are waited for while they load, not refused, as a new
+/// request's are.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Accepted;
 
 /// A model's settings: a [`Config`] that names the model.
 ///
