@@ -3,15 +3,19 @@
 use std::borrow::Cow;
 use std::convert::Infallible;
 use std::fmt;
+use std::marker::PhantomData;
 use std::time::Duration;
 
 use axum::response::sse::{self, KeepAlive};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse as _, Response};
 use futures_util::stream::{Stream, StreamExt};
+use schemars::JsonSchema;
 use serde::Serialize;
 use twite_core::{Error, Result};
 
-use super::{Frame, Frames, Piece};
+use super::{Frame, Frames, IntoResponse, Piece};
+use crate::openapi;
+use crate::sealed::{Sealed, Spec};
 
 /// One Server-Sent Event: data, and optionally a name and an id.
 ///
@@ -65,7 +69,7 @@ pub enum End {
     None,
 }
 
-/// A Server-Sent Events response: one `data:` message per item.
+/// A Server-Sent Events response: one `data:` message per item of type `T`.
 ///
 /// It is sent as `text/event-stream`, each item as JSON. See the [module
 /// documentation](super).
@@ -74,13 +78,14 @@ pub enum End {
 /// sends a keep-alive comment every 15 seconds without messages, so proxies
 /// keep idle streams open.
 #[must_use]
-pub struct Sse {
+pub struct Sse<T> {
     frames: Frames,
     end: End,
     keep_alive: Option<Duration>,
+    items: PhantomData<fn() -> T>,
 }
 
-impl Sse {
+impl<T: Serialize> Sse<T> {
     /// How often a keep-alive comment is sent without other messages, unless
     /// set with [`keep_alive`](Self::keep_alive).
     pub const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
@@ -90,10 +95,9 @@ impl Sse {
     /// # Errors
     ///
     /// The stream's first item, if it is an error, or does not serialize.
-    pub async fn new<S, T, E>(stream: S) -> Result<Self>
+    pub async fn new<S, E>(stream: S) -> Result<Self>
     where
         S: Stream<Item = Result<T, E>> + Send + 'static,
-        T: Serialize,
         E: Into<Error>,
     {
         Self::events(stream.map(|item| item.map(Event::new))).await
@@ -104,10 +108,9 @@ impl Sse {
     /// # Errors
     ///
     /// The stream's first item, if it is an error, or does not serialize.
-    pub async fn events<S, T, E>(stream: S) -> Result<Self>
+    pub async fn events<S, E>(stream: S) -> Result<Self>
     where
         S: Stream<Item = Result<Event<T>, E>> + Send + 'static,
-        T: Serialize,
         E: Into<Error>,
     {
         let frames = stream.map(|item| {
@@ -122,6 +125,7 @@ impl Sse {
             frames: Frames::start(frames).await?,
             end: End::Event("done"),
             keep_alive: Some(Self::DEFAULT_KEEP_ALIVE),
+            items: PhantomData,
         })
     }
 
@@ -139,7 +143,23 @@ impl Sse {
     }
 }
 
-impl IntoResponse for Sse {
+impl<T> Sealed for Sse<T> {}
+
+impl<T: JsonSchema> IntoResponse for Sse<T> {
+    fn describe(spec: &mut Spec<'_>) {
+        spec.document(|ctx, operation| {
+            let response = openapi::content_response(
+                ctx.schema.subschema_for::<T>(),
+                "text/event-stream",
+                "Server-Sent Events: a message per item, its data a JSON value of this schema. \
+                 A failure after the first item ends the stream with an `error` event, its \
+                 data an error as `kind`, `code` and `message`; otherwise it ends with its \
+                 end message, `event: done` unless set otherwise.",
+            );
+            openapi::set_ok(operation, response);
+        });
+    }
+
     fn into_response(self) -> Response {
         let end = self.end;
         let events = self.frames.into_stream().filter_map(move |piece| {
@@ -165,7 +185,7 @@ impl IntoResponse for Sse {
     }
 }
 
-impl fmt::Debug for Sse {
+impl<T> fmt::Debug for Sse<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Sse")
             .field("end", &self.end)
@@ -254,7 +274,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn endpoints_stream_and_answer_early_errors_with_a_status() {
-        async fn count(Json(to): Json<u32>) -> twite_core::Result<Sse> {
+        async fn count(Json(to): Json<u32>) -> twite_core::Result<Sse<u32>> {
             if to == 0 {
                 return Err(Error::invalid_input("count to at least 1"));
             }

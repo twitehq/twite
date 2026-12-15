@@ -11,16 +11,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use twite::config::{Config, ServerConfig};
+use twite::config::{Config, LoadedConfig, ServerConfig};
 use twite::endpoint::Limits;
-use twite::extract::Json;
+use twite::extract::{Json, State};
 use twite::{Router, middleware};
 
 /// The application's own `[greeting]` section.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Config)]
 #[serde(default, deny_unknown_fields)]
 struct Greeting {
     text: String,
@@ -42,9 +41,9 @@ async fn greet(State(greeting): State<Arc<Greeting>>, Json(name): Json<String>) 
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().init();
 
-    let config = Config::load()?;
-    let server: ServerConfig = config.section("server")?;
-    let greeting: Greeting = config.section("greeting")?;
+    let config = LoadedConfig::load()?;
+    let server: ServerConfig = config.get()?;
+    let greeting: Greeting = config.get()?;
 
     let app = Router::new()
         .route("/greet", greet)

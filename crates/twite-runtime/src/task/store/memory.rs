@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard};
 use jiff::Timestamp;
 use uuid::Uuid;
 
-use super::{Inserted, StoreFuture, TaskRecord, TaskStore, TaskUpdate};
+use super::{Inserted, StoreFuture, TaskRecord, TaskStore, TaskUpdate, Updated};
 use crate::task::TaskStatus;
 
 /// Keeps tasks in memory: the default store of [`Tasks`](crate::task::Tasks).
@@ -20,16 +20,32 @@ pub struct MemoryStore {
 #[derive(Debug, Default)]
 struct Records {
     tasks: HashMap<Uuid, TaskRecord>,
-    /// The task holding each idempotency key, by route and key.
-    keys: HashMap<(String, String), Uuid>,
+    /// The task holding each idempotency key.
+    keys: HashMap<KeyScope, Uuid>,
+}
+
+/// An idempotency key, which is unique within its route.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct KeyScope {
+    route: String,
+    key: String,
+}
+
+impl KeyScope {
+    /// The scope of a record's idempotency key, if it has one.
+    fn of(record: &TaskRecord) -> Option<Self> {
+        record.idempotency.as_ref().map(|idempotency| Self {
+            route: record.route.clone(),
+            key: idempotency.key.clone(),
+        })
+    }
 }
 
 impl Records {
     fn remove(&mut self, id: Uuid) -> Option<TaskRecord> {
         let record = self.tasks.remove(&id)?;
-        if let Some(idempotency) = &record.idempotency {
-            self.keys
-                .remove(&(record.route.clone(), idempotency.key.clone()));
+        if let Some(scope) = KeyScope::of(&record) {
+            self.keys.remove(&scope);
         }
         Some(record)
     }
@@ -54,12 +70,15 @@ impl MemoryStore {
 impl TaskStore for MemoryStore {
     fn insert(&self, record: TaskRecord) -> StoreFuture<'_, Inserted> {
         let mut records = self.lock();
-        if let Some(idempotency) = &record.idempotency {
-            let key = (record.route.clone(), idempotency.key.clone());
-            if let Some(existing) = records.keys.get(&key).and_then(|id| records.tasks.get(id)) {
+        if let Some(scope) = KeyScope::of(&record) {
+            if let Some(existing) = records
+                .keys
+                .get(&scope)
+                .and_then(|id| records.tasks.get(id))
+            {
                 return ready(Inserted::Existing(Box::new(existing.without_bodies())));
             }
-            records.keys.insert(key, record.id);
+            records.keys.insert(scope, record.id);
         }
         records.tasks.insert(record.id, record);
         ready(Inserted::New)
@@ -82,16 +101,19 @@ impl TaskStore for MemoryStore {
         id: Uuid,
         from: &'static [TaskStatus],
         update: TaskUpdate,
-    ) -> StoreFuture<'_, Option<(TaskStatus, TaskRecord)>> {
+    ) -> StoreFuture<'_, Option<Updated>> {
         let mut records = self.lock();
         let updated = records
             .tasks
             .get_mut(&id)
             .filter(|record| from.contains(&record.status))
             .map(|record| {
-                let before = record.status;
+                let previous = record.status;
                 update.apply(record);
-                (before, record.without_bodies())
+                Updated {
+                    previous,
+                    record: record.without_bodies(),
+                }
             });
         ready(updated)
     }

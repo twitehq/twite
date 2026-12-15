@@ -19,6 +19,9 @@ repository = { workspace = true }
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+# Lets every feature build, the UI ones included, which are exclusive. Not
+# `docsrs`, which dependencies read too.
+rustc-args = ["--cfg", "twite_any_ui"]
 
 [features]
 default = []
@@ -27,9 +30,16 @@ default = []
 prometheus = ["dep:metrics-exporter-prometheus"]
 
 # `extract::Multipart`, `File` and `TempFile`, for uploads
-multipart = ["axum/multipart", "twite-core/multipart", "dep:tempfile", "tokio/fs", "tokio/io-util"]
+multipart = ["axum/multipart", "aide/axum-multipart", "twite-core/multipart", "dep:tempfile", "tokio/fs", "tokio/io-util"]
 
-# `#[derive(FromMultipart)]`
+# A page to browse the OpenAPI document at `/docs`, built in: Scalar,
+# Swagger UI or ReDoc. Only one may be enabled, by the application: libraries
+# built on twite leave them off.
+scalar = ["aide/scalar"]
+swagger = ["aide/swagger"]
+redoc = ["aide/redoc"]
+
+# `#[derive(FromMultipart)]` and `#[derive(Config)]`
 macros = ["dep:twite-macros"]
 
 # The task store conformance tests, for the stores of other crates
@@ -38,9 +48,11 @@ test-util = []
 [dependencies]
 # Internal crates
 twite-config = { workspace = true }
-twite-core = { workspace = true, features = ["axum"] }
+twite-core = { workspace = true, features = ["axum", "openapi"] }
 twite-macros = { workspace = true, optional = true }
 
+aide = { workspace = true }
+schemars = { workspace = true }
 axum = { workspace = true, features = ["tokio", "http1", "http2", "json", "query", "matched-path", "original-uri", "macros"] }
 futures-util = { workspace = true }
 http-body = { workspace = true }

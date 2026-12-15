@@ -39,7 +39,7 @@ configuration's `[sqlite]` section:
 use twite::sqlite::SqliteStore;
 use twite::task::Tasks;
 
-let config = twite::config::Config::load()?;
+let config = twite::config::LoadedConfig::load()?;
 let tasks = Tasks::from_config(&config)?.store(SqliteStore::from_config(&config)?);
 // or: Tasks::new().store(SqliteStore::open("tasks.db")?)
 

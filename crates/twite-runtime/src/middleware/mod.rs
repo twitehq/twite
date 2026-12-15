@@ -2,10 +2,11 @@
 //!
 //! ```
 //! use twite_runtime::Router;
+//! use twite_runtime::extract::Text;
 //! use twite_runtime::middleware::Layers;
 //!
 //! let app: Router = Router::new()
-//!     .route("/hello", || async { "hello" })
+//!     .route("/hello", || async { Text::from("hello") })
 //!     .layer(Layers::new());
 //! ```
 //!

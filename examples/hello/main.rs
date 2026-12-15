@@ -21,7 +21,7 @@ async fn main() -> std::io::Result<()> {
 
     let app = Router::new()
         .route("/greet", greet)
-        .merge(Probes::new().routes())
+        .health(Probes::new())
         .layer(middleware::Layers::new());
 
     let listener = TcpListener::bind("127.0.0.1:3000").await?;
