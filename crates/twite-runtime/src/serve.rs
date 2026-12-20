@@ -21,18 +21,18 @@ type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 ///
 /// ```no_run
 /// use tokio::net::TcpListener;
-/// use twite_runtime::config::{Config, ServerConfig};
+/// use twite_runtime::config::{LoadedConfig, ServerConfig};
+/// use twite_runtime::extract::Text;
 /// use twite_runtime::health::Probes;
 /// use twite_runtime::{Router, middleware};
 ///
 /// # async fn run() -> std::io::Result<()> {
-/// let config = Config::load().expect("a valid configuration");
-/// let server: ServerConfig =
-///     config.section("server").expect("valid server settings");
+/// let config = LoadedConfig::load().expect("a valid configuration");
+/// let server: ServerConfig = config.get().expect("valid server settings");
 /// let listener = TcpListener::bind(&server.address).await?;
 /// let app = Router::new()
-///     .route("/hello", || async { "hello" })
-///     .merge(Probes::new().routes())
+///     .route("/hello", || async { Text::from("hello") })
+///     .health(Probes::new())
 ///     .config(&config)
 ///     .expect("valid router settings")
 ///     .layer(middleware::Layers::new());
@@ -133,13 +133,14 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use crate::Router;
+    use crate::extract::Text;
 
     #[tokio::test]
     async fn serves_over_tcp_and_shuts_down_gracefully() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let app = Router::new().route("/hello", || async { "hello" });
+        let app = Router::new().route("/hello", || async { Text::from("hello") });
         let server = tokio::spawn(
             super::serve(listener, app)
                 .with_graceful_shutdown(async {

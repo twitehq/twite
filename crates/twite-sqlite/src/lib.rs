@@ -13,10 +13,12 @@ use diesel::prelude::*;
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness as _, embed_migrations};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use twite_config::{Config, ConfigError};
+use twite_config::{Config, ConfigError, LoadedConfig};
 use twite_core::{Error, Result};
 use twite_runtime::task::TaskStatus;
-use twite_runtime::task::store::{Inserted, StoreFuture, TaskRecord, TaskStore, TaskUpdate};
+use twite_runtime::task::store::{
+    Inserted, StoreFuture, TaskRecord, TaskStore, TaskUpdate, Updated,
+};
 use uuid::Uuid;
 
 use self::row::{Changes, Head, Row, micros};
@@ -37,6 +39,10 @@ use self::schema::twite_tasks::dsl::{
 pub struct SqliteConfig {
     /// The database file, created if it does not exist.
     pub path: PathBuf,
+}
+
+impl Config for SqliteConfig {
+    const SECTION: &str = "sqlite";
 }
 
 impl SqliteConfig {
@@ -92,8 +98,8 @@ impl SqliteStore {
     /// # Errors
     ///
     /// If the section is invalid, or the database cannot be opened or set up.
-    pub fn from_config(config: &Config) -> std::result::Result<Self, ConfigError> {
-        let config: SqliteConfig = config.section("sqlite")?;
+    pub fn from_config(config: &LoadedConfig) -> std::result::Result<Self, ConfigError> {
+        let config: SqliteConfig = config.get()?;
         Self::open(&config.path).map_err(|error| {
             ConfigError::new(format!(
                 "cannot open the SQLite database {}: {error}",
@@ -163,6 +169,20 @@ impl TaskStore for SqliteStore {
         })
     }
 
+    fn by_key(&self, task_route: &str, key: &str) -> StoreFuture<'_, Option<TaskRecord>> {
+        let (task_route, key) = (task_route.to_owned(), key.to_owned());
+        self.run(move |connection| {
+            twite_tasks
+                .filter(route.eq(&task_route))
+                .filter(idempotency_key.eq(&key))
+                .select(Head::as_select())
+                .first(connection)
+                .optional()?
+                .map(Head::into_record)
+                .transpose()
+        })
+    }
+
     fn get(&self, task: Uuid, bodies: bool) -> StoreFuture<'_, Option<TaskRecord>> {
         self.run(move |connection| {
             if bodies {
@@ -184,7 +204,7 @@ impl TaskStore for SqliteStore {
         task: Uuid,
         from: &'static [TaskStatus],
         update: TaskUpdate,
-    ) -> StoreFuture<'_, Option<(TaskStatus, TaskRecord)>> {
+    ) -> StoreFuture<'_, Option<Updated>> {
         self.run(move |connection| {
             let Some(before) = head(connection, task)? else {
                 return Ok(None);
@@ -206,7 +226,10 @@ impl TaskStore for SqliteStore {
                     ))
                     .execute(connection)?;
             }
-            Ok(head(connection, task)?.map(|after| (before.status, after)))
+            Ok(head(connection, task)?.map(|record| Updated {
+                previous: before.status,
+                record,
+            }))
         })
     }
 
@@ -253,7 +276,7 @@ fn head(connection: &mut SqliteConnection, task: Uuid) -> QueryResult<Option<Tas
 
 #[cfg(test)]
 mod tests {
-    use twite_config::Config;
+    use twite_config::LoadedConfig;
     use twite_runtime::task::store::{Inserted, TaskStore as _, conformance};
 
     use super::SqliteStore;
@@ -278,7 +301,7 @@ mod tests {
         };
 
         // Reopened as a configuration names it.
-        let config = Config::from_toml(&format!(
+        let config = LoadedConfig::from_toml(&format!(
             "[sqlite]\npath = {:?}",
             path.display().to_string()
         ))
