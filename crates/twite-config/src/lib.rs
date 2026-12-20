@@ -58,5 +58,5 @@ pub mod optional_size;
 pub mod size;
 
 pub use crate::config::Config;
-pub use crate::error::ConfigError;
+pub use crate::error::{ConfigError, ConfigErrorKind};
 pub use crate::loaded::{CONFIG_FILE_VAR, DEFAULT_CONFIG_FILE, LoadedConfig};

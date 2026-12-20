@@ -8,7 +8,7 @@ use figment::providers::{Env, Format as _, Serialized, Toml};
 use figment::value::Dict;
 use serde::de::DeserializeOwned;
 
-use crate::{Config, ConfigError};
+use crate::{Config, ConfigError, ConfigErrorKind};
 
 /// The environment variable naming the configuration file.
 pub const CONFIG_FILE_VAR: &str = "TWITE_CONFIG";
@@ -40,10 +40,13 @@ impl LoadedConfig {
     pub fn load() -> Result<Self, ConfigError> {
         let file = match std::env::var_os(CONFIG_FILE_VAR).map(PathBuf::from) {
             Some(path) => Some(file(&path)?.ok_or_else(|| {
-                ConfigError::new(format!(
-                    "{CONFIG_FILE_VAR} names {}, which does not exist",
-                    path.display()
-                ))
+                ConfigError::of(
+                    ConfigErrorKind::FileNotFound,
+                    format!(
+                        "{CONFIG_FILE_VAR} names {}, which does not exist",
+                        path.display()
+                    ),
+                )
             })?),
             // The default file is read only if there is one.
             None => file(Path::new(DEFAULT_CONFIG_FILE))?,
@@ -84,7 +87,9 @@ impl LoadedConfig {
     /// # Errors
     ///
     /// If the section does not deserialize into `T`, such as without a
-    /// required setting: the error names the setting and where it came from.
+    /// required setting: the error names the setting and where it came from;
+    /// and if a section it is under is not a table, such as `models = 1`
+    /// for `[models.embedder]`.
     pub fn get<T: Config>(&self) -> Result<T, ConfigError> {
         self.section(T::SECTION)
     }
@@ -96,10 +101,30 @@ impl LoadedConfig {
     /// # Errors
     ///
     /// If the section does not deserialize into `T`: the error names the
-    /// setting and where it came from.
+    /// setting and where it came from; and if a section it is under is not a
+    /// table.
     pub fn section<T: DeserializeOwned>(&self, name: &str) -> Result<T, ConfigError> {
         if self.figment.contains(name) {
             return self.figment.extract_inner(name).map_err(ConfigError::from);
+        }
+        // Missing, unless under a value that is not a table, which has no
+        // sections: an error, not the defaults.
+        for (end, _) in name.match_indices('.') {
+            let parent = &name[..end];
+            let Ok(value) = self.figment.find_value(parent) else {
+                break;
+            };
+            if value.as_dict().is_none() {
+                let from = self
+                    .figment
+                    .find_metadata(parent)
+                    .map(|metadata| format!(", in {}", metadata.name))
+                    .unwrap_or_default();
+                return Err(ConfigError::of(
+                    ConfigErrorKind::Invalid,
+                    format!("`{parent}` is not a table, so it has no section [{name}]{from}"),
+                ));
+            }
         }
         // Without the section, an empty one: its errors are of the section
         // missing, not of where an empty one would come from.
@@ -110,10 +135,10 @@ impl LoadedConfig {
                     .into_iter()
                     .map(|error| error.kind.to_string())
                     .collect();
-                ConfigError::new(format!(
-                    "the section [{name}] is missing: {}",
-                    reasons.join("; ")
-                ))
+                ConfigError::of(
+                    ConfigErrorKind::Invalid,
+                    format!("the section [{name}] is missing: {}", reasons.join("; ")),
+                )
             })
     }
 
@@ -128,17 +153,26 @@ impl LoadedConfig {
 /// there, but not a file to read, such as a directory or a link to nothing,
 /// is an error.
 fn file(path: &Path) -> Result<Option<PathBuf>, ConfigError> {
-    let invalid = |why: String| ConfigError::new(format!("{} {why}", path.display()));
+    let invalid = |kind, why: String| ConfigError::of(kind, format!("{} {why}", path.display()));
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => Ok(Some(path.to_owned())),
-        Ok(_) => Err(invalid("is not a file".to_owned())),
+        Ok(_) => Err(invalid(
+            ConfigErrorKind::NotAFile,
+            "is not a file".to_owned(),
+        )),
         Err(error) if error.kind() == ErrorKind::NotFound => {
             match std::fs::symlink_metadata(path) {
                 Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-                _ => Err(invalid("is a link to nothing".to_owned())),
+                _ => Err(invalid(
+                    ConfigErrorKind::NotAFile,
+                    "is a link to nothing".to_owned(),
+                )),
             }
         }
-        Err(error) => Err(invalid(format!("cannot be read: {error}"))),
+        Err(error) => Err(invalid(
+            ConfigErrorKind::Unreadable,
+            format!("cannot be read: {error}"),
+        )),
     }
 }
 
@@ -156,7 +190,7 @@ mod tests {
     use serde::Deserialize;
 
     use super::{DEFAULT_CONFIG_FILE, LoadedConfig};
-    use crate::Config;
+    use crate::{Config, ConfigErrorKind};
 
     #[derive(Debug, PartialEq, Deserialize)]
     #[serde(default, deny_unknown_fields)]
@@ -233,6 +267,37 @@ mod tests {
     }
 
     #[test]
+    fn a_section_under_a_value_that_is_not_a_table_is_an_error() {
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default)]
+        struct Embedder {
+            batch_size: Option<usize>,
+        }
+
+        impl Config for Embedder {
+            const SECTION: &str = "models.embedder";
+        }
+
+        let error = LoadedConfig::from_toml("models = 1")
+            .unwrap()
+            .get::<Embedder>()
+            .unwrap_err();
+        assert_eq!(error.kind(), ConfigErrorKind::Invalid);
+        let message = error.to_string();
+        assert!(
+            message.contains("`models` is not a table, so it has no section [models.embedder]"),
+            "{message}"
+        );
+        // A table without it has the defaults.
+        let config = LoadedConfig::from_toml(
+            "[models]
+other = {}",
+        )
+        .unwrap();
+        assert!(config.get::<Embedder>().is_ok());
+    }
+
+    #[test]
     fn mistakes_are_errors_naming_the_setting() {
         let read = |toml: &str| {
             LoadedConfig::from_toml(toml)
@@ -300,26 +365,30 @@ mod tests {
             assert_eq!(config.get::<Server>().unwrap(), Server::default());
 
             jail.set_env("TWITE_CONFIG", "/no/such/twite.toml");
-            assert!(LoadedConfig::load().is_err());
+            let error = LoadedConfig::load().unwrap_err();
+            assert_eq!(error.kind(), ConfigErrorKind::FileNotFound);
 
             // A file that does not parse is an error, not missing sections.
             jail.create_file("broken.toml", "[models.sentiment\npositive = []")?;
             jail.set_env("TWITE_CONFIG", "broken.toml");
-            assert!(LoadedConfig::load().is_err());
+            let error = LoadedConfig::load().unwrap_err();
+            assert_eq!(error.kind(), ConfigErrorKind::Invalid);
 
             // A default one that is not a file is an error, not missing.
             jail.clear_env();
             std::fs::create_dir(DEFAULT_CONFIG_FILE).unwrap();
-            let error = LoadedConfig::load().unwrap_err().to_string();
-            assert!(error.contains("is not a file"), "{error}");
+            let error = LoadedConfig::load().unwrap_err();
+            assert_eq!(error.kind(), ConfigErrorKind::NotAFile);
+            assert!(error.to_string().contains("is not a file"), "{error}");
             std::fs::remove_dir(DEFAULT_CONFIG_FILE).unwrap();
 
             // Nor one that links to nothing.
             #[cfg(unix)]
             {
                 std::os::unix::fs::symlink("gone.toml", DEFAULT_CONFIG_FILE).unwrap();
-                let error = LoadedConfig::load().unwrap_err().to_string();
-                assert!(error.contains("a link to nothing"), "{error}");
+                let error = LoadedConfig::load().unwrap_err();
+                assert_eq!(error.kind(), ConfigErrorKind::NotAFile);
+                assert!(error.to_string().contains("a link to nothing"), "{error}");
             }
             Ok(())
         });

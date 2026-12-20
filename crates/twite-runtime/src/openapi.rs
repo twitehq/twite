@@ -223,8 +223,9 @@ impl OpenApi {
                 .into_iter()
                 .map(|documented| {
                     let mut operation = (documented.generate)(ctx);
-                    let path = template(&documented.path);
-                    add_path_parameters(&documented.path, &mut operation);
+                    let path = rename_task_id(&documented.path, &mut operation);
+                    add_path_parameters(&path, &mut operation);
+                    let path = template(&path);
                     dedupe_parameters(&mut operation);
                     // Ids are unique in a document: a taken one gets the
                     // first free number, such as `post_text_to_speech_2`.
@@ -672,6 +673,60 @@ pub(crate) const PATH_SCHEMAS: &str = "x-twite-path-schemas";
 /// The extension naming the captures [`PATH_SCHEMAS`] does not cover, such
 /// as a task route's `task_id`, which its endpoint's `Path<T>` never reads.
 pub(crate) const PATH_NOT_UNNAMED: &str = "x-twite-path-not-unnamed";
+
+/// The extension naming a task route's capture of the task's id, the last of
+/// its name in the path: renamed if the path also captures that name before
+/// it, as a prefix the endpoint is nested under can.
+pub(crate) const PATH_TASK_ID: &str = "x-twite-task-id";
+
+/// `path`, a route's, with the task's id, if it is a task route's, named
+/// apart from the other captures, its parameter too: the first of
+/// `task_id_2`, ... the path does not capture. The routes read the id by
+/// its place, not its name.
+fn rename_task_id(path: &str, operation: &mut Operation) -> String {
+    let Some(serde_json::Value::String(name)) = operation.extensions.shift_remove(PATH_TASK_ID)
+    else {
+        return path.to_owned();
+    };
+    let captures = captures(path);
+    if captures.iter().filter(|capture| **capture == name).count() < 2 {
+        return path.to_owned();
+    }
+    let mut fresh = format!("{name}_2");
+    let mut number = 3;
+    while captures.contains(&fresh.as_str()) {
+        fresh = format!("{name}_{number}");
+        number += 1;
+    }
+    // The task's id is the last capture of its name: after its endpoint's.
+    let placeholder = format!("{{{name}}}");
+    let Some(at) = path.rfind(&placeholder) else {
+        return path.to_owned();
+    };
+    let renamed = format!(
+        "{}{{{fresh}}}{}",
+        &path[..at],
+        &path[at + placeholder.len()..]
+    );
+    // Its parameter is the last of the name too, after the endpoint's own.
+    if let Some(ReferenceOr::Item(Parameter::Path { parameter_data, .. })) =
+        operation.parameters.iter_mut().rev().find(|parameter| {
+            matches!(parameter, ReferenceOr::Item(Parameter::Path { parameter_data, .. })
+                if parameter_data.name == name)
+        })
+    {
+        parameter_data.name.clone_from(&fresh);
+    }
+    if let Some(serde_json::Value::Array(names)) = operation.extensions.get_mut(PATH_NOT_UNNAMED) {
+        for not in names.iter_mut().rev() {
+            if *not == name.as_str() {
+                *not = serde_json::Value::String(fresh);
+                break;
+            }
+        }
+    }
+    renamed
+}
 
 /// Makes every capture of `path`, a route's, a required path parameter, and
 /// removes the path parameters it does not capture; adding the ones
@@ -1214,6 +1269,166 @@ mod tests {
         let name = &document["paths"]["/named"]["post"]["parameters"][0];
         assert_eq!(name["name"], "name");
         assert_eq!(name["required"], true, "{name}");
+    }
+
+    #[tokio::test]
+    async fn a_query_field_a_sibling_schema_requires_is_required() {
+        /// `name`, in one schema it composes, required by another.
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "only its schema is read")]
+        struct Split {
+            name: String,
+        }
+
+        impl JsonSchema for Split {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                "Split".into()
+            }
+
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                schemars::json_schema!({
+                    "allOf": [
+                        {"type": "object", "properties": {"name": {"type": "string"}}},
+                        {"required": ["name"]},
+                    ],
+                })
+            }
+        }
+
+        async fn split(_: Query<Split>) {}
+
+        let app: axum::Router = Router::new()
+            .route("/split", split)
+            .openapi(OpenApi::new("split", "1.0.0"))
+            .into();
+        let document = testing::get(&app, "/openapi.json").await.body;
+        let name = &document["paths"]["/split"]["post"]["parameters"][0];
+        assert_eq!(name["name"], "name");
+        assert_eq!(name["required"], true, "{name}");
+    }
+
+    #[tokio::test]
+    async fn a_path_object_within_nested_compositions_names_its_fields() {
+        /// An object two `allOf` deep.
+        #[derive(serde::Deserialize)]
+        struct Filter {
+            id: u32,
+        }
+
+        impl JsonSchema for Filter {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                "Filter".into()
+            }
+
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                schemars::json_schema!({
+                    "allOf": [{"allOf": [{
+                        "type": "object",
+                        "properties": {"id": {"type": "integer"}},
+                        "required": ["id"],
+                    }]}],
+                })
+            }
+        }
+
+        async fn filter(Path(filter): Path<Filter>) -> Plain {
+            filter.id.to_string().into()
+        }
+
+        let app: axum::Router = Router::new()
+            .route("/filter/{id}", filter)
+            .openapi(OpenApi::new("filter", "1.0.0"))
+            .into();
+        let document = testing::get(&app, "/openapi.json").await.body;
+        let id = &document["paths"]["/filter/{id}"]["post"]["parameters"][0];
+        assert_eq!(id["name"], "id", "{document}");
+        assert_eq!(id["schema"]["type"], "integer", "{id}");
+        assert_eq!(testing::post(&app, "/filter/7", "").await.body, 7);
+    }
+
+    #[tokio::test]
+    async fn a_schema_composing_itself_documents_its_fields_once() {
+        /// A schema whose `anyOf` refers to itself.
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "only its schema is read")]
+        struct Cycle {
+            name: String,
+        }
+
+        impl JsonSchema for Cycle {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                "Cycle".into()
+            }
+
+            fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                let this = generator.subschema_for::<Self>();
+                schemars::json_schema!({
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}},
+                    "required": ["name"],
+                    "anyOf": [this, {"type": "object"}],
+                })
+            }
+        }
+
+        async fn cycle(_: Query<Cycle>) {}
+
+        let app: axum::Router = Router::new()
+            .route("/cycle", cycle)
+            .openapi(OpenApi::new("cycle", "1.0.0"))
+            .into();
+        let document = testing::get(&app, "/openapi.json").await.body;
+        let parameters = document["paths"]["/cycle"]["post"]["parameters"]
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| panic!("{document}"));
+        let names: Vec<&str> = parameters
+            .iter()
+            .map(|parameter| parameter["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["name"]);
+    }
+
+    #[tokio::test]
+    async fn a_task_id_takes_a_name_its_nesting_does_not_capture() {
+        async fn job(Path(tenant): Path<u32>) -> Plain {
+            tenant.to_string().into()
+        }
+
+        let app: axum::Router = Router::new()
+            .nest(
+                "/tenants/{task_id}",
+                Router::new().route("/jobs", task(job)),
+            )
+            .tasks(Tasks::new())
+            .openapi(OpenApi::new("jobs", "1.0.0"))
+            .into();
+        let document = testing::get(&app, "/openapi.json").await.body;
+        let paths: Vec<&String> = document["paths"].as_object().unwrap().keys().collect();
+        let status = "/tenants/{task_id}/jobs/tasks/{task_id_2}";
+        assert!(paths.iter().any(|path| *path == status), "{paths:?}");
+        let types: Vec<(&str, &str)> = document["paths"][status]["get"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|parameter| parameter["in"] == "path")
+            .map(|parameter| {
+                let name = parameter["name"].as_str().unwrap();
+                (name, parameter["schema"]["type"].as_str().unwrap_or("?"))
+            })
+            .collect();
+        assert_eq!(types, [("task_id_2", "string"), ("task_id", "integer")]);
+
+        // The routes read the id by its place.
+        let reply = testing::post(&app, "/tenants/7/jobs", "").await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{:?}", reply.body);
+        let location = reply.headers[axum::http::header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let reply = testing::get(&app, &format!("{location}/result")).await;
+        assert_eq!(reply.body, 7);
     }
 
     #[tokio::test]

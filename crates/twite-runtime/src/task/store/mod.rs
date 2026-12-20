@@ -35,6 +35,10 @@ pub trait TaskStore: Send + Sync + 'static {
     /// same route already has: then returns that task, without its bodies.
     fn insert(&self, record: TaskRecord) -> StoreFuture<'_, Inserted>;
 
+    /// The task of `route` with the idempotency key `key`, without its
+    /// bodies, or `None` if no task of the route has it.
+    fn by_key(&self, route: &str, key: &str) -> StoreFuture<'_, Option<TaskRecord>>;
+
     /// The task with this id, with its request and result if `bodies` is
     /// set, and without them otherwise.
     fn get(&self, id: Uuid, bodies: bool) -> StoreFuture<'_, Option<TaskRecord>>;
@@ -66,6 +70,10 @@ pub trait TaskStore: Send + Sync + 'static {
 impl<T: TaskStore + ?Sized> TaskStore for std::sync::Arc<T> {
     fn insert(&self, record: TaskRecord) -> StoreFuture<'_, Inserted> {
         (**self).insert(record)
+    }
+
+    fn by_key(&self, route: &str, key: &str) -> StoreFuture<'_, Option<TaskRecord>> {
+        (**self).by_key(route, key)
     }
 
     fn get(&self, id: Uuid, bodies: bool) -> StoreFuture<'_, Option<TaskRecord>> {
@@ -430,6 +438,11 @@ pub mod conformance {
             Inserted::Existing(existing) => assert_eq!(existing.id, first.id),
             Inserted::New => panic!("the key was taken"),
         }
+        let keyed = store.by_key("/echo", "key").await.unwrap().unwrap();
+        assert_eq!(keyed.id, first.id);
+        assert!(keyed.request.is_none(), "without its bodies");
+        assert!(store.by_key("/other", "key").await.unwrap().is_none());
+        assert!(store.by_key("/echo", "other").await.unwrap().is_none());
         let other_route = record("/other", Some("key"));
         assert!(matches!(
             store.insert(other_route).await.unwrap(),

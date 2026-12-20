@@ -215,11 +215,15 @@ fn route(
                 .extensions
                 .insert(openapi::PATH_SCHEMAS.to_owned(), schemas);
         }
-        // Not the task's id, which the endpoint does not read.
+        // Not the task's id, which the endpoint does not read, and which is
+        // renamed once the path is whole, if a prefix captures its name.
         operation.extensions.insert(
             openapi::PATH_NOT_UNNAMED.to_owned(),
             serde_json::json!([task_id]),
         );
+        operation
+            .extensions
+            .insert(openapi::PATH_TASK_ID.to_owned(), serde_json::json!(task_id));
         operation
             .parameters
             .push(ReferenceOr::Item(Parameter::Path {

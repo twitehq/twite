@@ -81,11 +81,12 @@
 //! [health probes](crate::Router::health) watch every registered model.
 //!
 //! Work already accepted waits for a model that loads instead: a
-//! [task](crate::task), queued or recovered when the application starts,
-//! stays pending until the models its route uses loaded, and a request
-//! already in a [batch](crate::batch) waits within its own time; a batch no
-//! caller waits for any more does not run. A new request to a batch endpoint
-//! is refused, as at any other.
+//! [task](crate::task) queued, or recovered when the application starts,
+//! stays pending, without a slot, until the models its route uses loaded,
+//! then runs on the instances it took, its time starting then; a request
+//! already in a [batch](crate::batch) waits within its own time, and a batch
+//! no caller waits for any more does not run. A new request is refused, as
+//! is a new task or a retry at a route using the model.
 //!
 //! # Reloading
 //!
@@ -121,9 +122,11 @@ pub const MODEL_FAILED: &str = "model_failed";
 /// The code of errors for reloading a model that is already reloading.
 pub const MODEL_RELOADING: &str = "model_reloading";
 
-/// The code of errors for replacing a model whose requests ran too long.
+/// The code of errors for swapping a model before an instance is free.
 ///
-/// The current instance serves on.
+/// A replacement's current instance still had requests running after the
+/// request timeout, or an instance swapped out or rejected earlier was still
+/// being freed. The current instance serves on.
 pub const MODEL_STILL_IN_USE: &str = "model_still_in_use";
 
 /// The code of errors for replacing a model, or recovering it, after an
@@ -139,13 +142,16 @@ mod registry;
 
 pub(crate) use self::handle::{Loaded, ModelHandle, Swap};
 pub use self::models::{Models, Reloaded};
-pub(crate) use self::registry::{Registration, Registry, WeakRegistry, start_all};
+pub(crate) use self::registry::{
+    Admission, Instances, Registration, Registry, RouteModels, WeakRegistry, start_all,
+};
 
-/// The extension of a request for work already accepted, such as a task's:
-/// the models it uses are waited for while they load, not refused, as a new
-/// request's are.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Accepted;
+/// The extension of a request for work already accepted, such as a task's,
+/// with the instances it took when it started: the models it uses are
+/// those, or waited for while they load, not refused, as a new request's
+/// are.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Accepted(pub(crate) Instances);
 
 /// A model's settings: a [`Config`] that names the model.
 ///

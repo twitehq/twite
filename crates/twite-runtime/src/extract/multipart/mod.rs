@@ -167,6 +167,10 @@ where
                     },
                 );
             }
+            let limited = media
+                .schema
+                .as_ref()
+                .is_some_and(|schema| has_limited_part(schema.json_schema.as_value()));
             body.content.insert("multipart/form-data".to_owned(), media);
             operation.request_body = Some(spec::ReferenceOr::Item(body));
             openapi::add_errors(
@@ -184,8 +188,28 @@ where
                     ),
                 ],
             );
+            if limited {
+                openapi::add_errors(ctx, operation, &[(413, "A part is larger than its limit.")]);
+            }
         });
     }
+}
+
+/// The schema keyword of a form's part with a limit: the most bytes it may
+/// have, each time it is sent.
+pub(crate) const MAX_BYTES: &str = "x-twite-max-bytes";
+
+/// Whether a part of the form `schema` has a limit.
+fn has_limited_part(schema: &serde_json::Value) -> bool {
+    schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        .any(|(_, part)| {
+            let part = part.get("items").unwrap_or(part);
+            part.get(MAX_BYTES).is_some()
+        })
 }
 
 /// A type read from a multipart form; derive it with
@@ -561,6 +585,8 @@ pub mod __private {
         pub required: bool,
         /// Whether it may be sent more than once, for a `Vec`.
         pub repeated: bool,
+        /// The most bytes it may have, each time it is sent.
+        pub limit: Option<usize>,
     }
 
     /// The schema of a form of `parts`, closed to others if it denies
@@ -573,10 +599,14 @@ pub mod __private {
             if part.required {
                 required.push(part.name);
             }
+            let mut schema = part.schema;
+            if let Some(limit) = part.limit {
+                limit_part(&mut schema, limit, part.repeated);
+            }
             let schema = if part.repeated {
-                schemars::json_schema!({"type": "array", "items": part.schema})
+                schemars::json_schema!({"type": "array", "items": schema})
             } else {
-                part.schema
+                schema
             };
             properties.insert(part.name.to_owned(), schema.to_value());
         }
@@ -589,6 +619,22 @@ pub mod __private {
             schema.insert("additionalProperties".to_owned(), false.into());
         }
         schema
+    }
+
+    /// Documents the most bytes a part may have, `limit`: in its
+    /// description, and as [`MAX_BYTES`](super::MAX_BYTES).
+    fn limit_part(schema: &mut Schema, limit: usize, repeated: bool) {
+        let each = if repeated { " each" } else { "" };
+        let said = format!("At most {limit} bytes{each}.");
+        let description = match schema
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(description) => format!("{description}\n\n{said}"),
+            None => said,
+        };
+        schema.insert("description".to_owned(), description.into());
+        schema.insert(super::MAX_BYTES.to_owned(), limit.into());
     }
 
     #[must_use]
@@ -788,6 +834,55 @@ mod tests {
             );
             assert!(form["encoding"]["image"].is_null(), "unrestricted");
             assert!(form["encoding"]["language"].is_null(), "plain text");
+        }
+
+        #[tokio::test]
+        async fn the_document_has_each_parts_limit() {
+            #[derive(FromMultipart)]
+            #[multipart(crate = "crate")]
+            #[expect(dead_code, reason = "only its schema is read")]
+            struct Gallery {
+                #[multipart(limit = "1 KiB")]
+                images: Vec<File>,
+                caption: String,
+            }
+
+            async fn gallery(_: Multipart<Gallery>) {}
+
+            let app: axum::Router = Router::new()
+                .route("/transcribe", transcribe)
+                .route("/gallery", gallery)
+                .openapi(crate::openapi::OpenApi::new("transcriber", "1.0.0"))
+                .into();
+            let document = crate::testing::get(&app, "/openapi.json").await.body;
+            let parts = |path: &str| {
+                document["paths"][path]["post"]["requestBody"]["content"]["multipart/form-data"]
+                    ["schema"]["properties"]
+                    .clone()
+            };
+
+            let audio = &parts("/transcribe")["audio"];
+            assert_eq!(audio[crate::extract::multipart::MAX_BYTES], 16, "{audio}");
+            assert_eq!(audio["description"], "At most 16 bytes.");
+            assert!(
+                parts("/transcribe")["image"]["items"][crate::extract::multipart::MAX_BYTES]
+                    .is_null()
+            );
+            let images = &parts("/gallery")["images"]["items"];
+            assert_eq!(
+                images[crate::extract::multipart::MAX_BYTES],
+                1024,
+                "{images}"
+            );
+            assert_eq!(images["description"], "At most 1024 bytes each.");
+            assert!(parts("/gallery")["caption"][crate::extract::multipart::MAX_BYTES].is_null());
+
+            let too_large = &document["paths"]["/transcribe"]["post"]["responses"]["413"];
+            let description = too_large["description"].as_str().unwrap_or_default();
+            assert!(
+                description.contains("A part is larger than its limit."),
+                "{too_large}"
+            );
         }
 
         fn audio() -> Part {

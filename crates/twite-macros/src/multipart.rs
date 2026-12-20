@@ -241,12 +241,18 @@ impl Field {
         let inner = &self.inner;
         let required = self.shape == Shape::Required && !self.default;
         let repeated = self.shape == Shape::Repeated;
+        let limit = if let Some(limit) = self.limit {
+            quote!(::core::option::Option::Some(#limit))
+        } else {
+            quote!(::core::option::Option::None)
+        };
         quote! {
             #private::Part {
                 name: #part,
                 schema: <#inner as #private::FromField>::schema(generator),
                 required: #required,
                 repeated: #repeated,
+                limit: #limit,
             }
         }
     }

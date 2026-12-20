@@ -26,14 +26,20 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             (format!("models.{model}"), Some(model))
         }
     };
+    // A key of `[models]` that environment variables reach too, which are
+    // lowercased and split at `__`.
     if let Some(model) = &model
-        && (model.is_empty() || model.contains('.'))
+        && (model.is_empty()
+            || model.contains("__")
+            || !model
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
     {
         return Err(syn::Error::new_spanned(
             name,
             format!(
-                "invalid model name `{model}`: name it with `#[config(model = \"..\")]`, without \
-                 `.`"
+                "invalid model name `{model}`: name it with `#[config(model = \"..\")]`, of \
+                 lowercase ASCII letters, digits and `_`, without `__`"
             ),
         ));
     }
@@ -164,10 +170,13 @@ mod tests {
             error_of(parse_quote! { #[config(model = "")] struct A; })
                 .contains("invalid model name ``")
         );
-        assert!(
-            error_of(parse_quote! { #[config(model = "a.b")] struct A; })
-                .contains("invalid model name `a.b`")
-        );
+        for name in ["a.b", "Echo", "a__b", "text-embedder", "é"] {
+            let input: DeriveInput = parse_quote! { #[config(model = #name)] struct A; };
+            assert!(
+                error_of(input).contains(&format!("invalid model name `{name}`")),
+                "{name}"
+            );
+        }
         assert!(
             error_of(parse_quote! { #[config(section = "a..b")] struct A; })
                 .contains("invalid section `a..b`")

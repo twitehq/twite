@@ -21,7 +21,7 @@ use crate::sealed::{Sealed, Spec};
 /// [`MODEL_LOADING`](crate::model::MODEL_LOADING); once it failed to load,
 /// an [`Internal`](twite_core::ErrorKind::Internal) error with the code
 /// [`MODEL_FAILED`](crate::model::MODEL_FAILED). A [task](crate::task),
-/// already accepted, waits for it instead, within its time. See
+/// already accepted, gets the instance it started with. See
 /// [models](crate::model).
 ///
 /// It keeps the instance it was given for the whole request: a
@@ -92,8 +92,8 @@ impl<M: Load> fmt::Debug for Model<M> {
 impl<M> Sealed for Model<M> {}
 
 /// The model, while loaded: a `503` while it is still loading, which every
-/// endpoint documents, and a `500` if it failed to load. Work already
-/// accepted, a task's, waits for it while it loads.
+/// endpoint documents, and a `500` if it failed to load. A task gets the
+/// instance it started with.
 impl<M, S> FromRequestParts<S> for Model<M>
 where
     M: Load,
@@ -101,10 +101,13 @@ where
 {
     fn from_request_parts(parts: &mut Parts, _: &S) -> impl Future<Output = Result<Self>> + Send {
         let registry = parts.extensions.get::<Registry>();
-        if parts.extensions.get::<Accepted>().is_some() {
-            Either::Left(Self::when_ready(registry))
-        } else {
-            Either::Right(std::future::ready(Self::from_registry(registry)))
+        match parts.extensions.get::<Accepted>() {
+            // The instance the task started with.
+            Some(Accepted(instances)) => match instances.get::<M>() {
+                Some(loaded) => Either::Right(std::future::ready(Ok(Self(loaded)))),
+                None => Either::Left(Self::when_ready(registry)),
+            },
+            None => Either::Right(std::future::ready(Self::from_registry(registry))),
         }
     }
 

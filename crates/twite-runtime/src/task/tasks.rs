@@ -33,6 +33,7 @@ use super::store::{
 use super::{Resume, Resumed};
 use crate::abort::AbortOnDrop;
 use crate::config::{ConfigError, LoadedConfig, TasksConfig};
+use crate::model::{Admission, Instances, RouteModels};
 use crate::{endpoint, telemetry};
 
 const PENDING: &[TaskStatus] = &[TaskStatus::Pending];
@@ -409,12 +410,14 @@ impl Tasks {
     }
 
     /// Runs a failed or cancelled task again, as a new task, with the
-    /// [sensitive headers](Self::sensitive_headers) of `headers`.
+    /// [sensitive headers](Self::sensitive_headers) of `headers`, if `admit`
+    /// lets it: refused with its error otherwise.
     pub(super) async fn retry(
         &self,
         scope: Scope<'_>,
         id: &str,
         headers: &HeaderMap,
+        admit: impl FnOnce() -> Result<()>,
     ) -> Result<TaskInfo> {
         let record = self.find(Some(scope), id, true).await?;
         match record.status {
@@ -429,6 +432,7 @@ impl Tasks {
         let Some(request) = record.request else {
             return Err(not_retryable("The task's request is no longer kept."));
         };
+        admit()?;
 
         self.forget_expired().await;
         let retry = TaskRecord {
@@ -450,17 +454,30 @@ impl Tasks {
     }
 
     /// Adds a pending task with its request, unless a task of the route has
-    /// the same idempotency key: then returns that one.
+    /// the same idempotency key: then returns that one. A new task is added
+    /// only if `admit` lets it, and refused with its error otherwise.
     pub(super) async fn submit(
         &self,
         scope: Scope<'_>,
         request: StoredRequest,
         idempotency: Option<Idempotency>,
+        admit: impl FnOnce() -> Result<()>,
     ) -> Result<Submitted> {
         self.forget_expired().await;
         let fingerprint = idempotency
             .as_ref()
             .map(|idempotency| idempotency.fingerprint);
+        if let Err(refused) = admit() {
+            // Refused as new, but the task its key names is still answered.
+            let existing = match &idempotency {
+                Some(idempotency) => self.backend().by_key(scope.route, &idempotency.key).await?,
+                None => None,
+            };
+            return match existing {
+                Some(existing) => replayed(&existing, fingerprint),
+                None => Err(refused),
+            };
+        }
         let record = TaskRecord {
             idempotency,
             ..TaskRecord::pending(scope.route, scope.path, self.now(), request)
@@ -475,37 +492,21 @@ impl Tasks {
                     is_new: true,
                 })
             }
-            Inserted::Existing(existing) => {
-                let same = existing
-                    .idempotency
-                    .as_ref()
-                    .map(|idempotency| idempotency.fingerprint)
-                    == fingerprint;
-                if !same {
-                    return Err(Error::unprocessable(
-                        "The Idempotency-Key was already used for a different request.",
-                    )
-                    .with_code(IDEMPOTENCY_KEY_REUSED));
-                }
-                Ok(Submitted {
-                    id: existing.id,
-                    info: existing.info(),
-                    is_new: false,
-                })
-            }
+            Inserted::Existing(existing) => replayed(&existing, fingerprint),
         }
     }
 
-    /// Runs a pending task in the background once `ready`, such as once the
-    /// models it uses loaded, and a slot is free, for at most `timeout`.
+    /// Runs a pending task in the background once a slot is free and none
+    /// of the `models` it uses is loading, on their instances then, for at
+    /// most `timeout`.
     pub(super) fn schedule<F, Fut>(
         &self,
         id: Uuid,
         timeout: Option<Duration>,
-        ready: impl Future<Output = ()> + Send + 'static,
+        models: RouteModels,
         run: F,
     ) where
-        F: FnOnce() -> Fut + Send + 'static,
+        F: FnOnce(Instances) -> Fut + Send + 'static,
         Fut: Future<Output = Response> + Send + 'static,
     {
         let tasks = self.clone();
@@ -513,9 +514,7 @@ impl Tasks {
         // it is added.
         let mut handles = self.handles();
         let task = tokio::spawn(async move {
-            // Pending meanwhile: one stopped then runs again on recovery.
-            ready.await;
-            tasks.run(id, timeout, run).await;
+            tasks.run(id, timeout, models, run).await;
             tasks.handles().remove(&id);
         });
         handles.insert(id, task.abort_handle());
@@ -535,13 +534,26 @@ impl Tasks {
         kept
     }
 
-    async fn run<F, Fut>(&self, id: Uuid, timeout: Option<Duration>, run: F)
+    async fn run<F, Fut>(&self, id: Uuid, timeout: Option<Duration>, models: RouteModels, run: F)
     where
-        F: FnOnce() -> Fut + Send + 'static,
+        F: FnOnce(Instances) -> Fut + Send + 'static,
         Fut: Future<Output = Response> + Send + 'static,
     {
-        let Ok(_permit) = Arc::clone(&self.inner.running).acquire_owned().await else {
-            return;
+        // The models' instances, taken with the slot: while one loads, the
+        // task gives the slot back and waits pending, not running, so that
+        // neither its time nor a slot goes on it, and one stopped meanwhile
+        // runs again on recovery.
+        let (_permit, instances) = loop {
+            let Ok(permit) = Arc::clone(&self.inner.running).acquire_owned().await else {
+                return;
+            };
+            match models.take() {
+                Admission::Ready(instances) => break (permit, instances),
+                Admission::Loading(_, loaded) => {
+                    drop(permit);
+                    loaded.await;
+                }
+            }
         };
         let start = TaskUpdate::start(self.now());
         match self.backend().update(id, PENDING, start).await {
@@ -556,7 +568,7 @@ impl Tasks {
 
         // Its own task, so a panic fails only this task; aborted with this
         // one when the task is cancelled, and when it runs out of time.
-        let mut handler = AbortOnDrop(tokio::spawn(run()));
+        let mut handler = AbortOnDrop(tokio::spawn(run(instances)));
         let outcome = match timeout {
             Some(timeout) => tokio::time::timeout(timeout, &mut handler).await.ok(),
             None => Some((&mut handler).await),
@@ -798,6 +810,27 @@ impl Clock {
             .and_then(|elapsed| self.start.checked_add(elapsed).ok())
             .unwrap_or(Timestamp::MAX)
     }
+}
+
+/// The task `existing` an idempotency key names, submitted again: refused
+/// if its request had another `fingerprint`.
+fn replayed(existing: &TaskRecord, fingerprint: Option<[u8; 32]>) -> Result<Submitted> {
+    let same = existing
+        .idempotency
+        .as_ref()
+        .map(|idempotency| idempotency.fingerprint)
+        == fingerprint;
+    if !same {
+        return Err(Error::unprocessable(
+            "The Idempotency-Key was already used for a different request.",
+        )
+        .with_code(IDEMPOTENCY_KEY_REUSED));
+    }
+    Ok(Submitted {
+        id: existing.id,
+        info: existing.info(),
+        is_new: false,
+    })
 }
 
 /// The error for a task id that does not exist, or has expired.

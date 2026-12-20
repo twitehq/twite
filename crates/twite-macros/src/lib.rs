@@ -46,7 +46,9 @@ pub fn derive_from_multipart(input: TokenStream) -> TokenStream {
 /// The section is named after the type, in snake case, without a `Config`
 /// suffix. `#[config(section = "..")]` names it; `#[config(model)]` makes it
 /// a model's settings, `[models.<name>]`, which also implements
-/// `ModelConfig`, and `#[config(model = "..")]` names that model.
+/// `ModelConfig`, and `#[config(model = "..")]` names that model: of
+/// lowercase ASCII letters, digits and `_`, without `__`, so that
+/// environment variables reach it.
 #[proc_macro_derive(Config, attributes(config))]
 pub fn derive_config(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

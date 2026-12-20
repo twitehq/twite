@@ -84,6 +84,20 @@ impl TaskStore for MemoryStore {
         ready(Inserted::New)
     }
 
+    fn by_key(&self, route: &str, key: &str) -> StoreFuture<'_, Option<TaskRecord>> {
+        let records = self.lock();
+        let scope = KeyScope {
+            route: route.to_owned(),
+            key: key.to_owned(),
+        };
+        let record = records
+            .keys
+            .get(&scope)
+            .and_then(|id| records.tasks.get(id))
+            .map(TaskRecord::without_bodies);
+        ready(record)
+    }
+
     fn get(&self, id: Uuid, bodies: bool) -> StoreFuture<'_, Option<TaskRecord>> {
         let records = self.lock();
         let record = records.tasks.get(&id).map(|record| {

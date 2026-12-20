@@ -122,15 +122,20 @@ impl Models {
     /// # Errors
     ///
     /// The reload's error, the current instance still serving; a
+    /// [`Timeout`](ErrorKind::Timeout) with the code
+    /// [`MODEL_STILL_IN_USE`](super::MODEL_STILL_IN_USE), the current
+    /// instance serving on, if an instance rejected by an earlier reload is
+    /// still being freed after the application's request timeout; a
     /// [`Conflict`](ErrorKind::Conflict) with the code
     /// [`MODEL_RELOADING`](super::MODEL_RELOADING) while `M` already
     /// reloads; an [`Unavailable`](ErrorKind::Unavailable) one while it
     /// first loads, or before the application is built; a
-    /// [`NotFound`](ErrorKind::NotFound) one if `M` is not registered; and,
-    /// for a failed `M`, which loads from scratch, an
+    /// [`NotFound`](ErrorKind::NotFound) one if `M` is not registered; and an
     /// [`Internal`](ErrorKind::Internal) one with the code
-    /// [`MODEL_NOT_FREED`](super::MODEL_NOT_FREED) if an earlier instance's
-    /// destructor panicked.
+    /// [`MODEL_NOT_FREED`](super::MODEL_NOT_FREED) if the destructor of an
+    /// instance rejected by an earlier reload panicked, the current instance
+    /// serving on, or, for a failed `M`, which loads from scratch, of any
+    /// earlier instance.
     pub async fn reload_with<M: Load>(&self, settings: M::Config) -> Result<Reloaded> {
         self.swap::<M>(Some(settings), Swap::Overlap).await
     }
@@ -154,7 +159,11 @@ impl Models {
     /// the requests still running on the current instance finish, within
     /// the application's request timeout; it is freed, and the next one
     /// loads. If the next one fails to load, the previous settings load
-    /// again; if those fail too, the model is failed, and liveness fails.
+    /// again, once the instance it rejected is freed, within the request
+    /// timeout again; if it is not, as its destructor blocks or panics, or
+    /// the previous settings fail too, the model is failed, and liveness
+    /// fails. The error is the next one's either way: whether the previous
+    /// settings serve again is in the logs and the health probes.
     ///
     /// # Errors
     ///
@@ -308,7 +317,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use axum::http::{Method, StatusCode};
+    use axum::http::{HeaderValue, Method, StatusCode};
     use serde::Deserialize;
     use serde_json::json;
     use tokio::sync::Notify;
@@ -617,56 +626,155 @@ mod tests {
     /// An application with a task and a batch endpoint using the model.
     fn accepting() -> Router {
         use crate::batch::{Fixed, batch};
-        use crate::task::{Tasks, task};
-
-        /// Uses no model.
-        async fn plain() -> Json<&'static str> {
-            Json("plain")
-        }
+        use crate::task::task;
 
         Router::new()
             .route("/version", version)
             .route("/task", task(version))
-            .route("/plain", task(plain))
             .route(
                 "/batched",
                 batch(batched).schedule(Fixed::new(Duration::from_millis(100))),
             )
             .model::<Weights>()
-            // One slot, which a task waiting for its model does not take.
-            .tasks(Tasks::new().max_running(1))
+    }
+
+    /// Where a task's answer says to follow it.
+    fn location(reply: &testing::Reply) -> String {
+        reply.headers[axum::http::header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned()
     }
 
     #[tokio::test(start_paused = true)]
-    async fn new_requests_are_refused_while_loading_but_a_task_waits() {
+    async fn new_requests_and_tasks_are_refused_while_loading() {
         let app = axum::Router::from(accepting());
 
-        for path in ["/version", "/batched"] {
+        for path in ["/version", "/batched", "/task"] {
             let reply = send(&app, request(Method::POST, path, Some("1"))).await;
+            assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
             assert_eq!(reply.body["code"], MODEL_LOADING, "{path}");
         }
-        // Accepted, a task runs once the model has loaded.
+        tokio::time::sleep(Duration::from_secs(2)).await;
         let reply = send(&app, request(Method::POST, "/task", None)).await;
         assert_eq!(reply.status, StatusCode::ACCEPTED);
-        let location = |reply: &testing::Reply| {
-            reply.headers[axum::http::header::LOCATION]
-                .to_str()
-                .unwrap()
-                .to_owned()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_submitted_again_is_answered_while_its_model_loads() {
+        let router = accepting();
+        let models = router.models();
+        let app = axum::Router::from(router);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let keyed = |key| {
+            let mut request = request(Method::POST, "/task", None);
+            request
+                .headers_mut()
+                .insert("idempotency-key", HeaderValue::from_static(key));
+            request
         };
+
+        let submitted = send(&app, keyed("first")).await;
+        assert_eq!(submitted.status, StatusCode::ACCEPTED);
+        let replacing =
+            tokio::spawn(async move { models.replace_with::<Weights>(settings(2)).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // Not a new task: the one it names.
+        let again = send(&app, keyed("first")).await;
+        assert_eq!(again.status, StatusCode::ACCEPTED, "{:?}", again.body);
+        assert_eq!(again.body["id"], submitted.body["id"]);
+        // A new one is refused.
+        let new = send(&app, keyed("second")).await;
+        assert_eq!(new.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(new.body["code"], MODEL_LOADING);
+
+        replacing.await.unwrap().unwrap();
+        let new = send(&app, keyed("second")).await;
+        assert_eq!(new.status, StatusCode::ACCEPTED, "not taken while refused");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_task_waits_pending_for_a_replacement_not_running() {
+        use crate::task::{Tasks, task};
+
+        /// Holds the one slot until released.
+        async fn occupy(State(gates): State<Arc<Gates>>) -> Json<&'static str> {
+            gates.holding.notify_one();
+            gates.release.notified().await;
+            Json("done")
+        }
+
+        let gates = Arc::new(Gates::default());
+        let router = Router::new()
+            .route("/occupy", task(occupy))
+            // Less than the replacement's load.
+            .route("/task", task(version).timeout(Duration::from_millis(500)))
+            .with_state(Arc::clone(&gates))
+            .model::<Weights>()
+            .tasks(Tasks::new().max_running(1));
+        let models = router.models();
+        let app = axum::Router::from(router);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        send(&app, request(Method::POST, "/occupy", None)).await;
+        gates.holding.notified().await;
+        // Queued behind it, before the replacement begins.
+        let reply = send(&app, request(Method::POST, "/task", None)).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED);
         let task = location(&reply);
-        // Pending while it waits, not taking the one slot from another.
-        let reply = send(&app, request(Method::POST, "/plain", None)).await;
-        let plain = location(&reply);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let reply = testing::get(&app, &format!("{plain}/result")).await;
-        assert_eq!(reply.body, "plain");
+        let replacing =
+            tokio::spawn(async move { models.replace_with::<Weights>(settings(2)).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // The slot is free while the next instance loads, past the task's
+        // time: it waits pending, without the slot.
+        gates.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(700)).await;
         assert_eq!(testing::get(&app, &task).await.body["status"], "pending");
 
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(replacing.await.unwrap().unwrap().generation, 2);
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let reply = testing::get(&app, &format!("{task}/result")).await;
         assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
-        assert_eq!(reply.body, json!([1, 1, false]));
+        assert_eq!(reply.body, json!([2, 2, false]), "run on the next instance");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_is_refused_while_its_model_loads() {
+        use crate::task::task;
+
+        async fn failing(_: Model<Weights>) -> Result<Json<u32>> {
+            Err(twite_core::Error::internal("failed"))
+        }
+
+        let router = Router::new()
+            .route("/failing", task(failing))
+            .model::<Weights>();
+        let models = router.models();
+        let app = axum::Router::from(router);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let reply = send(&app, request(Method::POST, "/failing", None)).await;
+        let failed = location(&reply);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(testing::get(&app, &failed).await.body["status"], "failed");
+
+        let replacing =
+            tokio::spawn(async move { models.replace_with::<Weights>(settings(2)).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let retry = format!("{failed}/retry");
+        let reply = send(&app, request(Method::POST, &retry, None)).await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reply.body["code"], MODEL_LOADING);
+        // One that could never be retried is told so.
+        let unknown = format!("/failing/tasks/{}/retry", uuid::Uuid::new_v4());
+        let reply = send(&app, request(Method::POST, &unknown, None)).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+
+        replacing.await.unwrap().unwrap();
+        let reply = send(&app, request(Method::POST, &retry, None)).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED);
     }
 
     #[tokio::test(start_paused = true)]

@@ -46,9 +46,15 @@
 //! answers with an error status, which includes a request its extractors
 //! reject, panics, or runs out of time, with the code [`TASK_TIMED_OUT`]. Its
 //! time is its route's [`timeout`](crate::endpoint::Endpoint::timeout) if it
-//! sets one, and the [`Tasks::timeout`] otherwise; the application's timeout
-//! only covers accepting it. Either way its response is kept, and
-//! `GET .../tasks/{id}/result` answers with it as it was.
+//! sets one, and the [`Tasks::timeout`] otherwise, from when it starts
+//! running; the application's timeout only covers accepting it.
+//!
+//! A task starts once a slot is free and the [models](crate::model) its
+//! route uses are loaded, and runs on those instances. While one loads, such
+//! as during a [replacement](crate::model::Models::replace), it stays
+//! pending, and new tasks and retries at its route are refused with the code
+//! [`MODEL_LOADING`](crate::model::MODEL_LOADING). Either way its response is
+//! kept, and `GET .../tasks/{id}/result` answers with it as it was.
 //!
 //! A [streamed](crate::response) response is kept whole once its stream ends,
 //! up to the [`max_result_size`](Tasks::max_result_size).
@@ -123,6 +129,7 @@ use self::store::{Idempotency, StoredRequest};
 use self::tasks::Scope;
 pub use self::tasks::Tasks;
 use crate::endpoint::{self, Endpoint, EndpointRoutes, IntoEndpoint, RouteTimeout};
+use crate::model::{Accepted, Admission, Instances, Registry, RouteModels};
 
 /// Where an endpoint's task routes are, under its path.
 const TASKS: &str = "/tasks";
@@ -242,27 +249,20 @@ where
         .map(|timeout| timeout.0)
         .or_else(|| tasks.run_timeout());
 
-    // Waited for while the task is pending, not running: the models its route
-    // uses, while they load, as when the application starts.
-    let ready = request
-        .extensions()
-        .get::<crate::model::Registry>()
-        .map(|registry| {
-            registry.ready_for(
-                request
-                    .extensions()
-                    .get::<MatchedPath>()
-                    .map_or("", MatchedPath::as_str),
-            )
-        });
-    let ready = async move {
-        if let Some(ready) = ready {
-            ready.await;
-        }
-    };
+    // What the task runs on: taken once it has a slot, and waited for while
+    // it is pending, not running, while one loads.
+    let models = route_models(
+        request.extensions().get::<Registry>(),
+        request
+            .extensions()
+            .get::<MatchedPath>()
+            .map_or("", MatchedPath::as_str),
+    );
 
     if let Some(Resume(id)) = request.extensions_mut().remove::<Resume>() {
-        tasks.schedule(id, timeout, ready, move || run(handler, request, state));
+        tasks.schedule(id, timeout, models, move |instances| {
+            run(handler, request, state, instances)
+        });
         let mut response = StatusCode::ACCEPTED.into_response();
         response.extensions_mut().insert(Resumed);
         return Ok(response);
@@ -305,12 +305,14 @@ where
     let request = Request::from_parts(parts, Body::from(body));
 
     let submitted = tasks
-        .submit(scope, stored, idempotency)
+        // A new task is refused while a model it uses loads, as a new
+        // request is: only work already accepted waits.
+        .submit(scope, stored, idempotency, || refuse_while_loading(&models))
         .await
         .map_err(IntoResponse::into_response)?;
     if submitted.is_new {
-        tasks.schedule(submitted.id, timeout, ready, move || {
-            run(handler, request, state)
+        tasks.schedule(submitted.id, timeout, models, move |instances| {
+            run(handler, request, state, instances)
         });
     }
 
@@ -330,13 +332,33 @@ where
     Ok(accepted(&path, info))
 }
 
-/// Runs the endpoint's handler on a task's request: accepted, so the models
-/// it uses are waited for while they load.
-async fn run<S>(handler: MethodRouter<S>, mut request: Request, state: S) -> Response
+/// The models the route at `path` uses, if the application has any.
+fn route_models(registry: Option<&Registry>, path: &str) -> RouteModels {
+    registry
+        .map(|registry| registry.models_for(path))
+        .unwrap_or_default()
+}
+
+/// The error for a new task while a model its route uses is loading.
+fn refuse_while_loading(models: &RouteModels) -> Result<()> {
+    match models.take() {
+        Admission::Loading(error, _) => Err(error),
+        Admission::Ready(_) => Ok(()),
+    }
+}
+
+/// Runs the endpoint's handler on a task's request: accepted, with the
+/// instances of the models it uses that it took when it started.
+async fn run<S>(
+    handler: MethodRouter<S>,
+    mut request: Request,
+    state: S,
+    instances: Instances,
+) -> Response
 where
     S: Clone + Send + Sync + 'static,
 {
-    request.extensions_mut().insert(crate::model::Accepted);
+    request.extensions_mut().insert(Accepted(instances));
     let Ok(response) = handler.with_state::<()>(state).oneshot(request).await;
     response
 }
@@ -458,7 +480,7 @@ fn task_id(path: &str) -> String {
 }
 
 /// A path without a trailing slash, or `/` for the root.
-fn normalize(path: &str) -> &str {
+pub(crate) fn normalize(path: &str) -> &str {
     match path.trim_end_matches('/') {
         "" => "/",
         trimmed => trimmed,
@@ -568,8 +590,20 @@ async fn cancel(tasks: Tasks, task: TaskPath<3>) -> Result<Json<TaskInfo>> {
         .map(Json)
 }
 
-async fn retry(tasks: Tasks, task: TaskPath<3>, headers: HeaderMap) -> Result<Response> {
-    let info = tasks.retry(task.scope(), &task.id, &headers).await?;
+async fn retry(
+    tasks: Tasks,
+    task: TaskPath<3>,
+    registry: Option<axum::Extension<Registry>>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    // A new task, refused while a model it uses loads.
+    let registry = registry.map(|axum::Extension(registry)| registry);
+    let models = route_models(registry.as_ref(), &task.route);
+    let info = tasks
+        .retry(task.scope(), &task.id, &headers, || {
+            refuse_while_loading(&models)
+        })
+        .await?;
     Ok(accepted(&task.path, info))
 }
 

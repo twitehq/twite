@@ -10,17 +10,30 @@ use std::time::Duration;
 
 use serde::de::IgnoredAny;
 use twite_config::{Config, ConfigError, LoadedConfig};
+use twite_core::Error;
 use twite_core::check::Check;
 
-use super::{Load, ModelHandle, ModelId, name};
+use super::{Load, Loaded, ModelHandle, ModelId, name};
 
 /// A started model, as the registry holds it: a check, and its handle by
 /// type.
 trait Started: Check {
     fn as_any(&self) -> &dyn Any;
 
+    /// Its instance now, as a [`Loaded`] of the model, or why there is none.
+    fn take(&self) -> Taken;
+
     /// Waits until the model is not loading.
     fn ready(self: Arc<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+}
+
+/// A model's instance now, or why there is none.
+enum Taken {
+    Loaded(Box<dyn Any + Send + Sync>),
+    /// Loading: the error for a new request.
+    Loading(Error),
+    /// Failed: its extractor answers why.
+    Failed,
 }
 
 impl<M: Load> Started for ModelHandle<M> {
@@ -28,10 +41,74 @@ impl<M: Load> Started for ModelHandle<M> {
         self
     }
 
+    fn take(&self) -> Taken {
+        match self.now() {
+            Some(Ok(loaded)) => Taken::Loaded(Box::new(loaded)),
+            Some(Err(_)) => Taken::Failed,
+            None => Taken::Loading(super::handle::loading::<M>()),
+        }
+    }
+
     fn ready(self: Arc<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
             let _ = ModelHandle::ready(&self).await;
         })
+    }
+}
+
+/// The models a route uses, to take their instances together: what a task
+/// runs on.
+#[derive(Default)]
+pub(crate) struct RouteModels(Vec<(TypeId, Arc<dyn Started>)>);
+
+/// What taking a route's models gives.
+pub(crate) enum Admission {
+    /// The instance of each one loaded: a failed one has none.
+    Ready(Instances),
+    /// One is loading: the error for a new request, and what waits for it.
+    Loading(Error, Pin<Box<dyn Future<Output = ()> + Send>>),
+}
+
+impl RouteModels {
+    /// Their instances, unless one is loading: then none, rather than some
+    /// held while waiting for the rest.
+    pub(crate) fn take(&self) -> Admission {
+        let mut instances = HashMap::new();
+        for (id, model) in &self.0 {
+            match model.take() {
+                Taken::Loaded(loaded) => {
+                    instances.insert(*id, loaded);
+                }
+                Taken::Failed => {}
+                Taken::Loading(error) => {
+                    return Admission::Loading(error, Arc::clone(model).ready());
+                }
+            }
+        }
+        Admission::Ready(Instances(Arc::new(instances)))
+    }
+}
+
+/// The instances a task took when it started, by model: what its
+/// extractors give it.
+#[derive(Clone, Default)]
+pub(crate) struct Instances(Arc<HashMap<TypeId, Box<dyn Any + Send + Sync>>>);
+
+impl Instances {
+    /// The instance of `M`, if taken.
+    pub(crate) fn get<M: Load>(&self) -> Option<Loaded<M>> {
+        self.0
+            .get(&TypeId::of::<M>())?
+            .downcast_ref::<Loaded<M>>()
+            .cloned()
+    }
+}
+
+impl fmt::Debug for Instances {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Instances")
+            .field("count", &self.0.len())
+            .finish()
     }
 }
 
@@ -51,14 +128,21 @@ impl Registration {
     ///
     /// # Panics
     ///
-    /// If its name is empty or has a `.`, or the section of its settings is
-    /// not `[models.<NAME>]`.
+    /// If its name is empty, has a character other than a lowercase ASCII
+    /// letter, a digit or `_`, or has `__`, as environment variables,
+    /// lowercased and split at `__`, would not reach it; or if the section
+    /// of its settings is not `[models.<NAME>]`.
     pub(crate) fn of<M: Load>() -> Self {
         let section = <M::Config as Config>::SECTION;
+        let model = name::<M>();
         assert!(
-            !name::<M>().is_empty() && !name::<M>().contains('.'),
-            "the model name `{}` is not a key of `[models]`: it must be one, without `.`",
-            name::<M>()
+            !model.is_empty()
+                && !model.contains("__")
+                && model
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+            "the model name `{model}` is not a key of `[models]` that environment variables \
+             reach: it must be one, of lowercase ASCII letters, digits and `_`, without `__`"
         );
         assert!(
             section.strip_prefix("models.") == Some(name::<M>()),
@@ -169,7 +253,7 @@ pub struct Registry {
     /// How long a replacement waits for the requests still running on an
     /// instance: the application's request timeout.
     drain: Duration,
-    /// The models each route uses, by its path.
+    /// The models each route uses, by its path, without a trailing slash.
     routes: Arc<HashMap<String, Vec<TypeId>>>,
 }
 
@@ -230,7 +314,10 @@ impl Registry {
     pub(crate) fn with_routes(self, uses: &[(String, ModelId)]) -> Self {
         let mut routes: HashMap<String, Vec<TypeId>> = HashMap::new();
         for (path, model) in uses {
-            routes.entry(path.clone()).or_default().push(model.id);
+            routes
+                .entry(crate::task::normalize(path).to_owned())
+                .or_default()
+                .push(model.id);
         }
         Self {
             routes: Arc::new(routes),
@@ -238,22 +325,17 @@ impl Registry {
         }
     }
 
-    /// Waits until none of the models the route at `path` uses is loading:
-    /// what a task waits for before it runs. Holds the models, not the
-    /// registry, meanwhile.
-    pub(crate) fn ready_for(&self, path: &str) -> impl Future<Output = ()> + Send + use<> {
-        let models: Vec<Arc<dyn Started>> = self
-            .routes
-            .get(path)
-            .into_iter()
-            .flatten()
-            .filter_map(|id| self.handles.get(id).cloned())
-            .collect();
-        async move {
-            for model in models {
-                model.ready().await;
-            }
-        }
+    /// The models the route at `path` uses: what a task submitted there
+    /// runs on. Holds the models, not the registry.
+    pub(crate) fn models_for(&self, path: &str) -> RouteModels {
+        RouteModels(
+            self.routes
+                .get(crate::task::normalize(path))
+                .into_iter()
+                .flatten()
+                .filter_map(|id| Some((*id, Arc::clone(self.handles.get(id)?))))
+                .collect(),
+        )
     }
 
     /// A registry that does not keep this one's models.
@@ -471,5 +553,43 @@ mod tests {
         }
 
         let _ = Router::<()>::new().model::<Dotted>();
+    }
+
+    #[test]
+    #[should_panic(expected = "the model name `Echo` is not a key of `[models]` that environment")]
+    fn a_model_name_is_lowercase() {
+        crate::testing::model_settings!(EchoConfig = "Echo");
+
+        struct Echo;
+
+        impl Load for Echo {
+            type Config = EchoConfig;
+
+            async fn load(_: EchoConfig) -> Result<Self> {
+                tokio::task::yield_now().await;
+                Ok(Self)
+            }
+        }
+
+        let _ = Router::<()>::new().model::<Echo>();
+    }
+
+    #[test]
+    #[should_panic(expected = "the model name `text-embedder` is not a key of `[models]`")]
+    fn a_model_name_is_one_environment_variables_can_name() {
+        crate::testing::model_settings!(EmbedderConfig = "text-embedder");
+
+        struct Embedder;
+
+        impl Load for Embedder {
+            type Config = EmbedderConfig;
+
+            async fn load(_: EmbedderConfig) -> Result<Self> {
+                tokio::task::yield_now().await;
+                Ok(Self)
+            }
+        }
+
+        let _ = Router::<()>::new().model::<Embedder>();
     }
 }

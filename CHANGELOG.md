@@ -18,8 +18,9 @@ and this project adheres to
 - `twite-macros`: `#[derive(FromMultipart)]`, re-exported by
   `twite-runtime` with the `macros` feature, with serde-style attributes:
   `rename`, `limit = "50 MiB"`, `content_type = "image/*"` and `default` on
-  fields, `rename_all`, `deny_unknown_fields` and `crate` on the struct.
-  `twite` turns on `multipart` and `macros` by default.
+  fields, `rename_all`, `deny_unknown_fields` and `crate` on the struct; a
+  part's limit is in its schema, as bytes (`x-twite-max-bytes`), with its
+  `413`. `twite` turns on `multipart` and `macros` by default.
 - `twite-core`: the `Error` type (kind, code and message, serializable), its
   `ErrorKind` and a `Result` alias. With the `axum` feature, `Error` implements
   `IntoResponse` and converts from axum's extractor rejections, and with the
@@ -40,8 +41,12 @@ and this project adheres to
   type that names its section (`ServerConfig` is `[server]`), read with
   `LoadedConfig::get`; without its section it is read from an empty one, so
   required settings are errors and `#[serde(default)]` ones take defaults; `#[derive(Config)]`, with the `macros` feature, names
-  it after the type. Components and the application read theirs alike; errors
-  name the setting and where it came from. `duration` and `size` serde
+  it after the type; a section under a value that is not a table, such as
+  `models = 1`, is an error. Components and the application read theirs
+  alike; errors (`ConfigError`) name the setting and where it came from, and
+  `ConfigErrorKind` tells a named file missing, a path that is not a file, a
+  file that cannot be read, an invalid configuration and a reader's own error
+  apart. `duration` and `size` serde
   helpers read `"60s"` or `"1h 30m"`, and `"100 MiB"`.
 - `twite`: the facade. Each item has one import path: `Router`, `serve`,
   `Error` and the modules at the root, and one `health` module for the
@@ -119,7 +124,8 @@ and this project adheres to
     middleware again. `Tasks` runs them, with `max_running`, a time to
     live, a result size limit and a wait limit, and keeps them in a
     `TaskStore`: `MemoryStore` by default, or `twite-sqlite`'s
-    `SqliteStore`, which survives restarts. The store conformance tests are
+    `SqliteStore`, which survives restarts; a store finds a route's task by
+    its idempotency key (`by_key`). The store conformance tests are
     public with the `test-util` feature;
   - `telemetry`: request ids (`x-request-id`), a `request` tracing span per
     request with its method, route, request id, status and latency, and
@@ -128,7 +134,9 @@ and this project adheres to
     duration and rejections, and task counts and durations;
   - `model::Load` and `Router::model::<M>()`: a model implements `Load`:
     its settings, a `ModelConfig` that names the model and is read from
-    `[models.<name>]` (`#[derive(Config)]` with `#[config(model)]`), how it
+    `[models.<name>]` (`#[derive(Config)]` with `#[config(model)]`; a
+    name of lowercase ASCII letters, digits and `_`, without `__`, which
+    environment variables reach), how it
     loads, and how it warms up; the application registers it by type. Registered
     models load in the background when the application is built, and reach
     handlers and batch functions through the `Model<M>` extractor, with no
@@ -143,16 +151,23 @@ and this project adheres to
     with the optional `Load::reload` (a full `load` by default) while the
     current one serves, warm it up and switch; running requests finish on
     their instance, which is freed on a blocking thread after the last;
-    a failed reload keeps the current one; one reload runs at a time
+    a failed reload keeps the current one, and the next waits, within the
+    request timeout, for the instance it rejected to be freed
+    (`model_still_in_use` otherwise, and `model_not_freed` if its destructor
+    panicked); one reload runs at a time
     (`409 model_reloading`). `replace::<M>()` and `replace_with::<M>(settings)`,
     where memory does not hold two instances, drain the current one within
     the request timeout (`model_still_in_use` if it does not drain, and it
     serves on), free it, then load the next, answering new requests `503`
     meanwhile, while work already accepted waits for the model: a task,
     queued or recovered at start-up, stays pending, holding no slot, until
-    the models its route uses loaded, and a request already in a batch waits
+    the models its route uses loaded, then runs on those instances, its
+    timeout starting then (new tasks and retries are refused `503`, while a
+    submission sent again with its `Idempotency-Key` gets its task), and a
+    request already in a batch waits
     within its time (a batch no caller waits for does not run); a
-    failed load brings the previous settings back. A replacement also
+    failed load brings the previous settings back once the instance it
+    rejected is freed, in time, and fails the model otherwise. A replacement also
     waits for instances earlier reloads swapped out, which requests may still
     hold, until their destructors finish, and is refused
     (`model_not_freed`) once one panicked. `reload_if_changed` and

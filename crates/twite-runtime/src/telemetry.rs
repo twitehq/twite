@@ -84,7 +84,8 @@ pub const TASK_DURATION: &str = "twite.task.duration";
 /// Which instance of each model serves, by `model`.
 ///
 /// 1 for the first, and one more for each reload; 0 while none serves, as
-/// while one loads in place of another, or after it failed.
+/// while one loads in place of another, after it failed, or once every
+/// application in the process that has it is dropped.
 pub const MODEL_GENERATION: &str = "twite.model.generation";
 /// How many reloads finished, by `model` and `outcome`: `succeeded` or
 /// `failed`.

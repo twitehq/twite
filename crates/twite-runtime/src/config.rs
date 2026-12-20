@@ -44,8 +44,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 pub use twite_config::{
-    CONFIG_FILE_VAR, Config, ConfigError, DEFAULT_CONFIG_FILE, LoadedConfig, duration,
-    optional_duration, optional_size, size,
+    CONFIG_FILE_VAR, Config, ConfigError, ConfigErrorKind, DEFAULT_CONFIG_FILE, LoadedConfig,
+    duration, optional_duration, optional_size, size,
 };
 #[cfg(feature = "macros")]
 #[cfg_attr(docsrs, doc(cfg(feature = "macros")))]

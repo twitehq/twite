@@ -169,6 +169,20 @@ impl TaskStore for SqliteStore {
         })
     }
 
+    fn by_key(&self, task_route: &str, key: &str) -> StoreFuture<'_, Option<TaskRecord>> {
+        let (task_route, key) = (task_route.to_owned(), key.to_owned());
+        self.run(move |connection| {
+            twite_tasks
+                .filter(route.eq(&task_route))
+                .filter(idempotency_key.eq(&key))
+                .select(Head::as_select())
+                .first(connection)
+                .optional()?
+                .map(Head::into_record)
+                .transpose()
+        })
+    }
+
     fn get(&self, task: Uuid, bodies: bool) -> StoreFuture<'_, Option<TaskRecord>> {
         self.run(move |connection| {
             if bodies {
