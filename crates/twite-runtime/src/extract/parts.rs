@@ -67,17 +67,24 @@ fn document_path<T: JsonSchema>(ctx: &mut GenContext, operation: &mut Operation)
         .then(|| named_parameters(ctx, &schema, Location::Path))
         .filter(|parameters| other.is_none() || !parameters.is_empty());
     if let Some(parameters) = parameters {
-        add_parameters(ctx, operation, parameters);
         if let Some(other) = other {
-            // Another `Path<T>` with other properties: they must pass both.
-            let other = match operation.extensions.shift_remove(openapi::PATH_OTHER) {
-                Some(earlier) => openapi::both(&earlier, other),
-                None => other.clone(),
+            // For the captures its fields do not name, as another
+            // `Path<T>`'s may, and which the path knows once it is whole.
+            let names: Vec<&str> = parameters
+                .iter()
+                .map(|parameter| parameter.parameter_data_ref().name.as_str())
+                .collect();
+            let mut others = match operation.extensions.shift_remove(openapi::PATH_OTHER) {
+                Some(serde_json::Value::Array(others)) => others,
+                _ => Vec::new(),
             };
-            operation
-                .extensions
-                .insert(openapi::PATH_OTHER.to_owned(), other);
+            others.push(serde_json::json!({"names": names, "schema": other}));
+            operation.extensions.insert(
+                openapi::PATH_OTHER.to_owned(),
+                serde_json::Value::Array(others),
+            );
         }
+        add_parameters(ctx, operation, parameters);
         return;
     }
     // Other values have no names: the path names them when the document is

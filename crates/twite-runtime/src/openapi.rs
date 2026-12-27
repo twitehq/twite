@@ -670,9 +670,19 @@ pub(crate) fn both(schema: &serde_json::Value, other: &serde_json::Value) -> ser
 /// in order, or `{"each": schema}` for one schema for every value.
 pub(crate) const PATH_SCHEMAS: &str = "x-twite-path-schemas";
 
-/// The extension of a `Path<T>` object's other properties' schema, for the
-/// captures none of its fields names.
+/// The extension where each `Path<T>` object with other properties leaves
+/// their schema, `{"names": [..], "schema": ..}`, for the captures its
+/// fields, `names`, do not name, until the path names them.
 pub(crate) const PATH_OTHER: &str = "x-twite-path-other";
+
+/// An entry of [`PATH_OTHER`].
+#[derive(serde::Deserialize)]
+struct Other {
+    /// The object's fields.
+    names: Vec<String>,
+    /// The schema of its other properties.
+    schema: serde_json::Value,
+}
 
 /// The extension naming the captures [`PATH_SCHEMAS`] does not cover, such
 /// as a task route's `task_id`, which its endpoint's `Path<T>` never reads.
@@ -734,17 +744,22 @@ fn rename_task_id(path: &str, operation: &mut Operation) -> String {
 
 /// Makes every capture of `path`, a route's, a required path parameter, and
 /// removes the path parameters it does not capture; adding the ones
-/// the operation does not document: of the schemas a scalar or tuple
-/// `Path<T>` left in [`PATH_SCHEMAS`], in order, or else of an object's
-/// other properties, in [`PATH_OTHER`], or else strings. OpenAPI
-/// requires every path parameter, and requires it.
+/// the operation does not document, as strings. Each must pass the schema
+/// a scalar or tuple `Path<T>` left for it in [`PATH_SCHEMAS`], in order,
+/// and the one of the other properties of each object that does not name
+/// it, in [`PATH_OTHER`]. OpenAPI requires every path parameter, and
+/// requires it.
 fn add_path_parameters(path: &str, operation: &mut Operation) {
     let (mut schemas, each) = match operation.extensions.shift_remove(PATH_SCHEMAS) {
         Some(serde_json::Value::Array(schemas)) => (schemas.into_iter(), None),
         Some(serde_json::Value::Object(mut each)) => (Vec::new().into_iter(), each.remove("each")),
         _ => (Vec::new().into_iter(), None),
     };
-    let other = operation.extensions.shift_remove(PATH_OTHER);
+    let others: Vec<Other> = operation
+        .extensions
+        .shift_remove(PATH_OTHER)
+        .and_then(|others| serde_json::from_value(others).ok())
+        .unwrap_or_default();
     let not_unnamed: Vec<String> = operation
         .extensions
         .shift_remove(PATH_NOT_UNNAMED)
@@ -761,12 +776,19 @@ fn add_path_parameters(path: &str, operation: &mut Operation) {
     });
     for name in names {
         // Every capture has its place in a tuple's schemas, documented by
-        // another extractor or not.
-        let unnamed = if not_unnamed.iter().any(|not| not == name) {
-            None
-        } else {
-            schemas.next().or_else(|| each.clone())
-        };
+        // another extractor or not; an object's other properties are the
+        // captures it does not name. Neither reads one the endpoint does not.
+        let read = !not_unnamed.iter().any(|not| not == name);
+        let unnamed = read.then(|| schemas.next().or_else(|| each.clone()));
+        let others = others
+            .iter()
+            .filter(|other| read && !other.names.iter().any(|named| named == name))
+            .map(|other| other.schema.clone());
+        let unnamed = unnamed
+            .flatten()
+            .into_iter()
+            .chain(others)
+            .reduce(|schema, other| both(&schema, &other));
         let mut documented = false;
         for parameter in &mut operation.parameters {
             if let ReferenceOr::Item(Parameter::Path { parameter_data, .. }) = parameter
@@ -776,7 +798,7 @@ fn add_path_parameters(path: &str, operation: &mut Operation) {
                 // schema, but a path parameter always is.
                 parameter_data.required = true;
                 documented = true;
-                // Another `Path<T>` of the capture without its name: it
+                // Another `Path<T>` reads the capture without its name: it
                 // must pass both.
                 if let (Some(unnamed), ParameterSchemaOrContent::Schema(schema)) =
                     (&unnamed, &mut parameter_data.format)
@@ -791,7 +813,6 @@ fn add_path_parameters(path: &str, operation: &mut Operation) {
             continue;
         }
         let schema = unnamed
-            .or_else(|| other.clone())
             .and_then(|schema| schemars::Schema::try_from(schema).ok())
             .unwrap_or_else(|| schemars::json_schema!({"type": "string"}));
         operation
@@ -1410,6 +1431,70 @@ mod tests {
         let document = testing::get(&app, "/openapi.json").await.body;
         let a = &document["paths"]["/map/{a}"]["post"]["parameters"][0];
         assert_eq!(a["schema"]["type"], "integer", "{a}");
+    }
+
+    #[tokio::test]
+    async fn a_path_objects_other_properties_constrain_captures_others_read() {
+        /// `id`, and any other capture, `red` or `blue`.
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "only its schema is read")]
+        struct Tagged {
+            id: u32,
+            #[serde(flatten)]
+            rest: std::collections::HashMap<String, String>,
+        }
+
+        impl JsonSchema for Tagged {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                "Tagged".into()
+            }
+
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                schemars::json_schema!({
+                    "type": "object",
+                    "properties": {"id": {"type": "integer"}},
+                    "required": ["id"],
+                    "additionalProperties": {"enum": ["red", "blue"]},
+                })
+            }
+        }
+
+        /// The tag, by name.
+        #[derive(serde::Deserialize, JsonSchema)]
+        #[expect(dead_code, reason = "only its schema is read")]
+        struct Tag {
+            tag: String,
+        }
+
+        async fn unnamed(_: Path<Tagged>, _: Path<(u32, String)>) {}
+
+        async fn named(_: Path<Tagged>, _: Path<Tag>) {}
+
+        let app: axum::Router = Router::new()
+            .route("/unnamed/{id}/{tag}", unnamed)
+            .route("/named/{id}/{tag}", named)
+            .openapi(OpenApi::new("tagged", "1.0.0"))
+            .into();
+        let document = testing::get(&app, "/openapi.json").await.body;
+        for path in ["/unnamed/{id}/{tag}", "/named/{id}/{tag}"] {
+            let parameters = &document["paths"][path]["post"]["parameters"];
+            let schema = |name: &str| {
+                parameters
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|parameter| parameter["name"] == name)
+                    .map(|parameter| parameter["schema"].clone())
+            };
+            let tag = serde_json::json!({"enum": ["red", "blue"]});
+            assert_eq!(schema("tag"), Some(tag), "{path}: {parameters}");
+            // Not `id`, which the object names.
+            let id = schema("id").unwrap().to_string();
+            assert!(
+                id.contains("integer") && !id.contains("red"),
+                "{path}: {id}"
+            );
+        }
     }
 
     #[tokio::test]
