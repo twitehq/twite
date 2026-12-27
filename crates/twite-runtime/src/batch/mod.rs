@@ -8,10 +8,9 @@
 //! ```
 //! use std::sync::Arc;
 //!
-//! use axum::Json;
-//! use axum::extract::State;
 //! use twite_runtime::Router;
 //! use twite_runtime::batch::{Batch, batch};
+//! use twite_runtime::extract::{Json, State};
 //!
 //! struct Model;
 //!

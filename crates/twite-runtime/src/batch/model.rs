@@ -17,8 +17,8 @@ pub(super) struct LatencyModel {
     per_item: f64,
     /// Seconds every batch takes regardless of size.
     overhead: f64,
-    /// `(batch size, seconds)` of recent batches.
-    samples: VecDeque<(f64, f64)>,
+    /// Recent batches.
+    samples: VecDeque<Sample>,
     /// How many batches to ignore before recording. The first batch is
     /// usually slow (lazy initialization, caches), so it is not a sample.
     skip: usize,
@@ -55,15 +55,27 @@ impl LatencyModel {
         if self.samples.len() == SAMPLES {
             self.samples.pop_front();
         }
-        self.samples.push_back((count(n), duration.as_secs_f64()));
+        self.samples.push_back(Sample {
+            size: count(n),
+            seconds: duration.as_secs_f64(),
+        });
         self.refit();
     }
 
     fn refit(&mut self) {
         let len = count(self.samples.len());
-        let mean_n = self.samples.iter().map(|(n, _)| n).sum::<f64>() / len;
-        let mean_d = self.samples.iter().map(|(_, d)| d).sum::<f64>() / len;
-        let variance: f64 = self.samples.iter().map(|(n, _)| (n - mean_n).powi(2)).sum();
+        let mean_size = self.samples.iter().map(|sample| sample.size).sum::<f64>() / len;
+        let mean_seconds = self
+            .samples
+            .iter()
+            .map(|sample| sample.seconds)
+            .sum::<f64>()
+            / len;
+        let variance: f64 = self
+            .samples
+            .iter()
+            .map(|sample| (sample.size - mean_size).powi(2))
+            .sum();
 
         // With a single batch size there is no slope to fit: keep the time per
         // item and fit the overhead alone.
@@ -71,12 +83,19 @@ impl LatencyModel {
             let covariance: f64 = self
                 .samples
                 .iter()
-                .map(|(n, d)| (n - mean_n) * (d - mean_d))
+                .map(|sample| (sample.size - mean_size) * (sample.seconds - mean_seconds))
                 .sum();
             self.per_item = (covariance / variance).max(MIN_PER_ITEM);
         }
-        self.overhead = (mean_d - self.per_item * mean_n).max(0.0);
+        self.overhead = (mean_seconds - self.per_item * mean_size).max(0.0);
     }
+}
+
+/// A recorded batch: how many items it had, and how long it took.
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    size: f64,
+    seconds: f64,
 }
 
 /// A count as `f64`. Batch sizes are far below where `f64` loses precision.

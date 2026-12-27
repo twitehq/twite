@@ -29,11 +29,16 @@ axum = ["dep:axum", "dep:tracing"]
 # conversions from axum's multipart rejections and errors
 multipart = ["axum", "axum/multipart"]
 
+# `Error`'s schema and its OpenAPI responses, for API documentation
+openapi = ["axum", "dep:aide", "dep:schemars"]
+
 [dependencies]
 serde = { workspace = true }
 
 axum = { workspace = true, optional = true, features = ["json"] }
 tracing = { workspace = true, optional = true }
+aide = { workspace = true, optional = true }
+schemars = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

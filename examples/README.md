@@ -11,4 +11,5 @@ each `main.rs` says how to call it.
 | [`tasks`](tasks) | A task endpoint, followed and waited for under its path |
 | [`streaming`](streaming) | Server-Sent Events and newline-delimited JSON responses |
 | [`uploads`](uploads) | A multipart form read into a struct, with a file streamed to disk |
+| [`openapi`](openapi) | An OpenAPI document made from the endpoints' types, and a page to browse it |
 | [`config`](config) | Configuration from a file and the environment, with a section of the application's own |

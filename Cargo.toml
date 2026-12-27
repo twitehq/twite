@@ -27,6 +27,8 @@ repository = "https://github.com/twitehq/twite"
 # The whole of `clippy::pedantic` is denied.
 [workspace.lints.rust]
 missing_docs = "deny"
+# `twite_any_ui` lets builds with every feature enable several UI features.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(twite_any_ui)"] }
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
@@ -59,6 +61,10 @@ http-body = { version = "1", default-features = false }
 http-body-util = { version = "0.1", default-features = false }
 tower = { version = "0.5", default-features = false }
 tower-http = { version = "0.7", default-features = false }
+
+# OpenAPI
+aide = { version = "=0.16.0-alpha.4", default-features = false, features = ["axum", "axum-json", "axum-query"] }
+schemars = { version = "1", default-features = false, features = ["derive", "std"] }
 
 # Observability
 metrics = { version = "0.25", default-features = false }

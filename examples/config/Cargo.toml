@@ -16,7 +16,6 @@ path = "main.rs"
 [dependencies]
 twite = { workspace = true }
 
-axum = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = { workspace = true }

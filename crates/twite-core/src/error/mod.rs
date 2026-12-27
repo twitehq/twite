@@ -1,6 +1,8 @@
 //! The error type shared by every part of Twite.
 
 mod kind;
+#[cfg(feature = "openapi")]
+mod openapi;
 #[cfg(feature = "axum")]
 mod response;
 
@@ -65,9 +67,13 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// # assert!(find(7).is_err());
 /// ```
 #[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
 pub struct Error {
+    /// The broad category, which decides the HTTP status code.
     kind: ErrorKind,
+    /// A machine-readable identifier, the kind's name unless more specific.
     code: Cow<'static, str>,
+    /// A human-readable description.
     message: Cow<'static, str>,
     /// Sent as the `Retry-After` header, not in the body.
     #[serde(skip)]

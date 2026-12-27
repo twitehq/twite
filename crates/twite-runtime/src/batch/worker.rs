@@ -16,6 +16,7 @@ use super::LATENCY_EXCEEDED;
 use super::model::count;
 use super::output::{self, BatchOutput};
 use super::schedule::{Decision, QueueView, Schedule};
+use crate::abort::AbortOnDrop;
 use crate::telemetry;
 
 /// A request waiting for its batch.
@@ -221,7 +222,7 @@ where
         let started = Instant::now();
         let queue_duration =
             histogram!(telemetry::BATCH_QUEUE_DURATION, "batch" => Arc::clone(&self.shared.name));
-        let (inputs, waiting): (Vec<_>, Vec<_>) = self
+        let (inputs, mut waiting): (Vec<_>, Vec<_>) = self
             .queue
             .drain(..size)
             .map(|item| {
@@ -231,7 +232,22 @@ where
             .unzip();
         self.shared.release(size);
 
-        let results = self.execute(inputs).await;
+        // Stopped once no caller waits any more, such as when they all ran
+        // out of time while the batch waited for its model: their results
+        // would go nowhere.
+        let results = if waiting.is_empty() {
+            self.execute(inputs).await
+        } else {
+            let abandoned =
+                futures_util::future::join_all(waiting.iter_mut().map(oneshot::Sender::closed));
+            tokio::select! {
+                results = self.execute(inputs) => results,
+                _ = abandoned => {
+                    tracing::debug!(batch = %self.shared.name, size, "batch stopped: no caller waits");
+                    return;
+                }
+            }
+        };
         let duration = started.elapsed();
         self.record(size, duration);
         let batch = &self.shared.name;
@@ -258,7 +274,8 @@ where
             Err(panic) => return panicked(len, &*panic),
         };
 
-        match tokio::spawn(call).await {
+        // Stopped with this, when no caller waits any more.
+        match AbortOnDrop(tokio::spawn(call)).await {
             Ok(Ok(outputs)) => outputs.into_results(len),
             Ok(Err(error)) => output::replicate(error.into(), len),
             Err(error) if error.is_panic() => panicked(len, &*error.into_panic()),

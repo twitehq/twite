@@ -16,7 +16,10 @@ path = "main.rs"
 [dependencies]
 twite = { workspace = true }
 
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+serde = { workspace = true }
+
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal"] }
+tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [lints]

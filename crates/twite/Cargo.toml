@@ -19,6 +19,9 @@ repository = { workspace = true }
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+# Lets every feature build, the UI ones included, which are exclusive. Not
+# `docsrs`, which dependencies read too.
+rustc-args = ["--cfg", "twite_any_ui"]
 
 [features]
 default = ["prometheus", "multipart", "macros"]
@@ -26,10 +29,17 @@ default = ["prometheus", "multipart", "macros"]
 # `telemetry::Prometheus`, which serves metrics at `/metrics`
 prometheus = ["twite-runtime/prometheus"]
 
+# A page to browse the OpenAPI document at `/docs`, built in: Scalar,
+# Swagger UI or ReDoc. Only one may be enabled, by the application: libraries
+# built on twite leave them off.
+scalar = ["twite-runtime/scalar"]
+swagger = ["twite-runtime/swagger"]
+redoc = ["twite-runtime/redoc"]
+
 # `extract::Multipart`, `File` and `TempFile`, for uploads
 multipart = ["twite-runtime/multipart"]
 
-# `#[derive(FromMultipart)]`
+# `#[derive(FromMultipart)]` and `#[derive(Config)]`
 macros = ["twite-runtime/macros"]
 
 # `twite::sqlite`, a SQLite task store, so tasks survive restarts

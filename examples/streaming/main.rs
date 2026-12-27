@@ -12,12 +12,12 @@ use std::time::Duration;
 use futures_util::{StreamExt as _, stream};
 use tokio::net::TcpListener;
 use twite::extract::Json;
-use twite::response::Ndjson;
+use twite::response::ndjson::Ndjson;
 use twite::response::sse::Sse;
 use twite::{Error, Router, middleware};
 
 /// A toy generator: one word at a time, as a model's tokens arrive.
-async fn generate(Json(prompt): Json<String>) -> twite::Result<Sse> {
+async fn generate(Json(prompt): Json<String>) -> twite::Result<Sse<String>> {
     let words: Vec<String> = format!("Once upon a time, someone asked: {prompt}.")
         .split_whitespace()
         .map(str::to_owned)
@@ -30,7 +30,7 @@ async fn generate(Json(prompt): Json<String>) -> twite::Result<Sse> {
 }
 
 /// Counts up to a number, one line per second.
-async fn count(Json(to): Json<u32>) -> twite::Result<Ndjson> {
+async fn count(Json(to): Json<u32>) -> twite::Result<Ndjson<u32>> {
     let numbers = stream::iter(1..=to).then(|n| async move {
         tokio::time::sleep(Duration::from_secs(1)).await;
         Ok::<_, Error>(n)

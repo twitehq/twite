@@ -6,6 +6,7 @@
 //! curl localhost:3000/transcribe -F 'audio=@recording.wav;type=audio/wav' -F language=en
 //! ```
 
+use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::net::TcpListener;
 use twite::endpoint::{EndpointExt as _, MIB};
@@ -22,7 +23,7 @@ struct Transcribe {
 }
 
 /// What the endpoint answers: what it received.
-#[derive(Serialize)]
+#[derive(Serialize, JsonSchema)]
 struct Received {
     file_name: Option<String>,
     bytes: u64,

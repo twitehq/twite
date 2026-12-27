@@ -3,15 +3,21 @@
 use std::fmt;
 use std::path::Path;
 
+use aide::openapi::{MediaType, Operation, ReferenceOr, RequestBody, SchemaObject};
 use axum::RequestExt as _;
 use axum::body::Bytes;
-use axum::extract::{FromRequest, Request};
+use axum::extract::Request;
 use futures_util::StreamExt as _;
+use schemars::{Schema, SchemaGenerator};
 use tempfile::{NamedTempFile, TempPath};
 use tokio::io::AsyncWriteExt as _;
 use twite_core::{Error, Result};
 
-use super::{Field, FromField, check_content_type, content_type};
+use super::{Field, FromField};
+use crate::extract::FromRequest;
+use crate::extract::media::{check_content_type, content_type};
+use crate::openapi;
+use crate::sealed::{Sealed, Spec};
 
 /// An uploaded file, read into memory, with its name and content type.
 ///
@@ -116,15 +122,27 @@ impl FromField for File {
             data: field.bytes().await?,
         })
     }
+
+    fn schema(_: &mut SchemaGenerator) -> Schema {
+        crate::openapi::binary()
+    }
 }
 
-impl<S: Send + Sync> FromRequest<S> for File {
-    type Rejection = Error;
+impl Sealed for File {}
 
+/// A whole body of any content type, in memory.
+impl<S: Send + Sync> FromRequest<S> for File {
     async fn from_request(request: Request, state: &S) -> Result<Self> {
         let meta = Meta::of_request(&request);
-        let data = Bytes::from_request(request, state).await?;
+        let data = <Bytes as axum::extract::FromRequest<S>>::from_request(request, state).await?;
         Ok(Self { meta, data })
+    }
+
+    fn describe(spec: &mut Spec<'_>) {
+        spec.document(|ctx, operation| {
+            binary_body(operation);
+            openapi::add_errors(ctx, operation, &[(400, "The body could not be read.")]);
+        });
     }
 }
 
@@ -219,10 +237,42 @@ impl FromField for TempFile {
         }
         writer.finish(meta).await
     }
+
+    fn schema(_: &mut SchemaGenerator) -> Schema {
+        crate::openapi::binary()
+    }
 }
 
+/// Sets a request body of binary content, of any content type.
+fn binary_body(operation: &mut Operation) {
+    let mut body = RequestBody {
+        required: true,
+        ..RequestBody::default()
+    };
+    body.content.insert(
+        "*/*".to_owned(),
+        MediaType {
+            schema: Some(SchemaObject {
+                json_schema: crate::openapi::binary(),
+                example: None,
+                external_docs: None,
+            }),
+            ..MediaType::default()
+        },
+    );
+    operation.request_body = Some(ReferenceOr::Item(body));
+}
+
+impl Sealed for TempFile {}
+
+/// A whole body of any content type, streamed to a temporary file.
 impl<S: Send + Sync> FromRequest<S> for TempFile {
-    type Rejection = Error;
+    fn describe(spec: &mut Spec<'_>) {
+        spec.document(|ctx, operation| {
+            binary_body(operation);
+            openapi::add_errors(ctx, operation, &[(400, "The body could not be read.")]);
+        });
+    }
 
     async fn from_request(request: Request, _: &S) -> Result<Self> {
         let meta = Meta::of_request(&request);

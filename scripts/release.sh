@@ -54,8 +54,12 @@ semver() {
         echo "No crate is on crates.io yet; nothing to compare against."
         return 0
     fi
+    # The UI features are exclusive; `twite_any_ui` lets every feature build,
+    # for rustc and for rustdoc, which semver-checks reads the API with.
     # shellcheck disable=SC2086 # one `--package=<name>` per word
-    cargo semver-checks --all-features $packages
+    RUSTFLAGS="${RUSTFLAGS:-} --cfg twite_any_ui" \
+        RUSTDOCFLAGS="${RUSTDOCFLAGS:-} --cfg twite_any_ui" \
+        cargo semver-checks --all-features $packages
 }
 
 # Publishes, in dependency order, every workspace crate whose version is not on
