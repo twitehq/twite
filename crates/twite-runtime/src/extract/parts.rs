@@ -58,13 +58,26 @@ fn document_path<T: JsonSchema>(ctx: &mut GenContext, operation: &mut Operation)
     let schema = ctx.schema.subschema_for::<T>();
     let resolved = ctx.resolve_schema(&schema).clone();
     // An object's fields, a flattened enum's too, are the parameters of
-    // their names: not a map's, whose values all have one schema.
-    let map = resolved
+    // their names, and its other properties, if open, the other captures.
+    // A map has no fields: all its values, so every capture, have one schema.
+    let other = resolved
         .get("additionalProperties")
-        .is_some_and(serde_json::Value::is_object);
-    if !map && is_object(ctx, schema.as_value()) {
-        let parameters = named_parameters(ctx, &schema, Location::Path);
+        .filter(|other| other.is_object());
+    let parameters = is_object(ctx, schema.as_value())
+        .then(|| named_parameters(ctx, &schema, Location::Path))
+        .filter(|parameters| other.is_none() || !parameters.is_empty());
+    if let Some(parameters) = parameters {
         add_parameters(ctx, operation, parameters);
+        if let Some(other) = other {
+            // Another `Path<T>` with other properties: they must pass both.
+            let other = match operation.extensions.shift_remove(openapi::PATH_OTHER) {
+                Some(earlier) => openapi::both(&earlier, other),
+                None => other.clone(),
+            };
+            operation
+                .extensions
+                .insert(openapi::PATH_OTHER.to_owned(), other);
+        }
         return;
     }
     // Other values have no names: the path names them when the document is
@@ -109,17 +122,12 @@ fn fields(ctx: &GenContext, schema: &serde_json::Value) -> Vec<(String, Field)> 
     collect(ctx, schema, &mut Vec::new()).fields
 }
 
-/// `schema`, or the one it refers to, and that reference.
-fn resolve(ctx: &GenContext, schema: &serde_json::Value) -> (Option<String>, serde_json::Value) {
-    let reference = schema
-        .get("$ref")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let resolved = match schemars::Schema::try_from(schema.clone()) {
+/// The schema `schema` refers to, or `schema`.
+fn resolve(ctx: &GenContext, schema: &serde_json::Value) -> serde_json::Value {
+    match schemars::Schema::try_from(schema.clone()) {
         Ok(schema) => ctx.resolve_schema(&schema).as_value().clone(),
         Err(_) => schema.clone(),
-    };
-    (reference, resolved)
+    }
 }
 
 /// A field a value can have: its schema, and whether every value has it.
@@ -140,16 +148,35 @@ struct Collected {
 }
 
 /// Collects what `schema` says of its objects, and the schemas it composes,
-/// at any depth. A reference to a schema it is within, `within`, adds
-/// nothing more: its fields are already there.
+/// at any depth: with a `$ref`, what it says itself and what the schema it
+/// refers to says, as both apply. A reference to a schema it is within,
+/// `within`, adds nothing more: its fields are already there.
 fn collect(ctx: &GenContext, schema: &serde_json::Value, within: &mut Vec<String>) -> Collected {
-    let (reference, schema) = resolve(ctx, schema);
-    if let Some(reference) = &reference {
-        if within.contains(reference) {
-            return Collected::default();
-        }
-        within.push(reference.clone());
+    let Some(reference) = schema.get("$ref").and_then(serde_json::Value::as_str) else {
+        return collect_own(ctx, schema, within);
+    };
+    let mut own = schema.clone();
+    if let Some(own) = own.as_object_mut() {
+        own.remove("$ref");
     }
+    let mut collected = collect_own(ctx, &own, within);
+    if !within.iter().any(|seen| seen == reference) {
+        within.push(reference.to_owned());
+        let referred = resolve(ctx, schema);
+        compose(&mut collected, collect(ctx, &referred, within));
+        within.pop();
+        settle(&mut collected);
+    }
+    collected
+}
+
+/// Collects what `schema`, without a `$ref`, says of its objects, and the
+/// schemas it composes.
+fn collect_own(
+    ctx: &GenContext,
+    schema: &serde_json::Value,
+    within: &mut Vec<String>,
+) -> Collected {
     let mut collected = Collected {
         fields: schema
             .get("properties")
@@ -187,11 +214,7 @@ fn collect(ctx: &GenContext, schema: &serde_json::Value, within: &mut Vec<String
     // Every one of `allOf` applies, as the properties do, its requirements
     // too.
     for branch in branches("allOf") {
-        collected.object |= branch.object;
-        collected.required.extend(branch.required);
-        for (name, field) in branch.fields {
-            add_field(&mut collected.fields, name, field);
-        }
+        compose(&mut collected, branch);
     }
     // One or some of `oneOf` and `anyOf`: a field all of them require is.
     for keyword in ["oneOf", "anyOf"] {
@@ -208,14 +231,24 @@ fn collect(ctx: &GenContext, schema: &serde_json::Value, within: &mut Vec<String
             add_field(&mut collected.fields, name, field);
         }
     }
-    // The requirements cover the fields composed with them.
+    settle(&mut collected);
+    collected
+}
+
+/// Adds what `other`, a schema that applies with `collected`'s, says.
+fn compose(collected: &mut Collected, other: Collected) {
+    collected.object |= other.object;
+    collected.required.extend(other.required);
+    for (name, field) in other.fields {
+        add_field(&mut collected.fields, name, field);
+    }
+}
+
+/// Requires the fields the requirements name, of whichever schema.
+fn settle(collected: &mut Collected) {
     for (name, field) in &mut collected.fields {
         field.required |= collected.required.contains(name);
     }
-    if reference.is_some() {
-        within.pop();
-    }
-    collected
 }
 
 /// The fields of one of `variants`: each one's, required if every variant

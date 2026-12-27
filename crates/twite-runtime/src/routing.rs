@@ -98,9 +98,8 @@ pub struct Router<S = ()> {
     /// The operations of the endpoints and their routes, for the OpenAPI
     /// document.
     operations: Vec<Documented>,
-    /// The models the endpoints use, by path, which the application must
-    /// register.
-    used_models: Vec<(String, ModelId)>,
+    /// The models the endpoints use, which the application must register.
+    used_models: Vec<Used>,
     /// The application's settings, which only the outermost router has.
     app: AppSettings,
 }
@@ -313,9 +312,13 @@ where
             extra,
             extra_operations,
             uses,
+            task,
         } = endpoint.into_routes(path);
-        self.used_models
-            .extend(uses.into_iter().map(|model| (path.to_owned(), model)));
+        self.used_models.extend(uses.into_iter().map(|model| Used {
+            path: path.to_owned(),
+            model,
+            task,
+        }));
         let handler = endpoint::limits_layer(handler, limits);
         self.endpoints.insert(path.to_owned());
         self.operations.push(operation.map(openapi::limit_errors));
@@ -391,12 +394,11 @@ where
                 .iter()
                 .map(|inner| nested_path(path, inner)),
         );
-        self.used_models.extend(
-            nested
-                .used_models
-                .into_iter()
-                .map(|(inner, model)| (nested_path(path, &inner), model)),
-        );
+        self.used_models
+            .extend(nested.used_models.into_iter().map(|used| Used {
+                path: nested_path(path, &used.path),
+                ..used
+            }));
         self.opaque |= nested.opaque;
         let inner = nested.inner;
         self.map(|router| router.nest(path, inner))
@@ -468,6 +470,15 @@ pub(crate) fn nested_path(prefix: &str, inner: &str) -> String {
     }
 }
 
+/// A model an endpoint uses.
+struct Used {
+    /// The endpoint's path.
+    path: String,
+    model: ModelId,
+    /// Whether the endpoint runs tasks, which take the model's instance.
+    task: bool,
+}
+
 impl Router {
     /// Builds the application: the router's routes with the application's
     /// limits, [`Tasks`] and configuration.
@@ -487,12 +498,12 @@ impl Router {
         } = self;
         let mut unregistered: Vec<String> = used_models
             .iter()
-            .filter(|(_, model)| {
+            .filter(|used| {
                 !app.registrations
                     .iter()
-                    .any(|registered| registered.model == *model)
+                    .any(|registered| registered.model == used.model)
             })
-            .map(|(path, model)| format!("`{path}` uses `{}`", model.name))
+            .map(|used| format!("`{}` uses `{}`", used.path, used.model.name))
             .collect();
         // A handler may use a model twice, as a batch function and its
         // input can.
@@ -547,7 +558,14 @@ impl Router {
             model::start_all(&app.registrations, &app.source.unwrap_or_default());
         let registry = registry
             .drain_within(defaults.timeout)
-            .with_routes(&used_models);
+            // Only task endpoints': one whose path differs by a trailing `/`
+            // shares its key, but not its tasks.
+            .with_routes(
+                used_models
+                    .iter()
+                    .filter(|used| used.task)
+                    .map(|used| (used.path.as_str(), used.model)),
+            );
         app.models.set(&registry);
         if let Some(health) = &app.health {
             // Set only here, once: the router is built once.

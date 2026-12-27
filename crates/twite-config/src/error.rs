@@ -23,8 +23,8 @@ pub enum ConfigErrorKind {
     NotAFile,
     /// The configuration file could not be read.
     Unreadable,
-    /// The configuration does not parse, or a section does not read, such
-    /// as without a required setting.
+    /// The configuration does not parse, such as a file that is not UTF-8
+    /// TOML, or a section does not read, such as without a required setting.
     Invalid,
     /// What a reader of the settings found wrong, with [`ConfigError::new`].
     Other,

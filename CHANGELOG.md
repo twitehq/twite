@@ -161,7 +161,8 @@ and this project adheres to
     serves on), free it, then load the next, answering new requests `503`
     meanwhile, while work already accepted waits for the model: a task,
     queued or recovered at start-up, stays pending, holding no slot, until
-    the models its route uses loaded, then runs on those instances, its
+    the models its route uses loaded, then runs on those instances, in a
+    batch too (or fails at once if one had failed), its
     timeout starting then (new tasks and retries are refused `503`, while a
     submission sent again with its `Idempotency-Key` gets its task), and a
     request already in a batch waits

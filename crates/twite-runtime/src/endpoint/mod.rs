@@ -283,6 +283,9 @@ pub struct EndpointRoutes<S> {
     pub(crate) extra_operations: Vec<Documented>,
     /// The models its handler uses, which the application must register.
     pub(crate) uses: Vec<ModelId>,
+    /// Whether its handler runs [tasks](crate::task), which take the
+    /// instances of the models it uses.
+    pub(crate) task: bool,
 }
 
 impl<S> EndpointRoutes<S> {
@@ -302,6 +305,7 @@ impl<S> EndpointRoutes<S> {
             extra: None,
             extra_operations: Vec::new(),
             uses: spec.into_models(),
+            task: false,
         }
     }
 }

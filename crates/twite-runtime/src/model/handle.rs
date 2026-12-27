@@ -125,13 +125,18 @@ impl<M: Load> State<M> {
         match self {
             Self::Loaded(loaded) => Ok(loaded.clone()),
             Self::Loading => Err(loading::<M>()),
-            Self::Failed => Err(Error::new(
-                ErrorKind::Internal,
-                format!("The model `{}` failed to load.", name::<M>()),
-            )
-            .with_code(MODEL_FAILED)),
+            Self::Failed => Err(failed::<M>()),
         }
     }
+}
+
+/// The error for a request that uses `M` once it failed to load.
+pub(super) fn failed<M: Load>() -> Error {
+    Error::new(
+        ErrorKind::Internal,
+        format!("The model `{}` failed to load.", name::<M>()),
+    )
+    .with_code(MODEL_FAILED)
 }
 
 /// A loaded instance of a model, and which one it is.

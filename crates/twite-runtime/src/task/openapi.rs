@@ -210,10 +210,10 @@ fn route(
             ..Operation::default()
         };
         // The endpoint's own path values, which its path names.
-        if let Some(schemas) = inner.extensions.shift_remove(openapi::PATH_SCHEMAS) {
-            operation
-                .extensions
-                .insert(openapi::PATH_SCHEMAS.to_owned(), schemas);
+        for extension in [openapi::PATH_SCHEMAS, openapi::PATH_OTHER] {
+            if let Some(schemas) = inner.extensions.shift_remove(extension) {
+                operation.extensions.insert(extension.to_owned(), schemas);
+            }
         }
         // Not the task's id, which the endpoint does not read, and which is
         // renamed once the path is whole, if a prefix captures its name.

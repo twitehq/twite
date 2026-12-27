@@ -35,6 +35,20 @@ impl<M: Load> Model<M> {
         handle::<M>(registry)?.loaded().map(Self)
     }
 
+    /// The model as the instance `loaded`.
+    pub(crate) fn of(loaded: Loaded<M>) -> Self {
+        Self(loaded)
+    }
+
+    /// The model from the application's registry now, or its error once it
+    /// failed; `None` while it loads.
+    pub(crate) fn now(registry: Option<&Registry>) -> Option<Result<Self>> {
+        match handle::<M>(registry) {
+            Ok(handle) => handle.now().map(|now| now.map(Self)),
+            Err(error) => Some(Err(error)),
+        }
+    }
+
     /// The model from the application's registry, once it is not loading:
     /// for work already accepted. Holds the model, not the registry, while
     /// it waits.
@@ -102,9 +116,10 @@ where
     fn from_request_parts(parts: &mut Parts, _: &S) -> impl Future<Output = Result<Self>> + Send {
         let registry = parts.extensions.get::<Registry>();
         match parts.extensions.get::<Accepted>() {
-            // The instance the task started with.
+            // The instance the task started with, or the error of the model
+            // that had failed then, even if it recovers meanwhile.
             Some(Accepted(instances)) => match instances.get::<M>() {
-                Some(loaded) => Either::Right(std::future::ready(Ok(Self(loaded)))),
+                Some(now) => Either::Right(std::future::ready(now.map(Self))),
                 None => Either::Left(Self::when_ready(registry)),
             },
             None => Either::Right(std::future::ready(Self::from_registry(registry))),

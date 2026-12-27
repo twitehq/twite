@@ -670,6 +670,10 @@ pub(crate) fn both(schema: &serde_json::Value, other: &serde_json::Value) -> ser
 /// in order, or `{"each": schema}` for one schema for every value.
 pub(crate) const PATH_SCHEMAS: &str = "x-twite-path-schemas";
 
+/// The extension of a `Path<T>` object's other properties' schema, for the
+/// captures none of its fields names.
+pub(crate) const PATH_OTHER: &str = "x-twite-path-other";
+
 /// The extension naming the captures [`PATH_SCHEMAS`] does not cover, such
 /// as a task route's `task_id`, which its endpoint's `Path<T>` never reads.
 pub(crate) const PATH_NOT_UNNAMED: &str = "x-twite-path-not-unnamed";
@@ -731,7 +735,8 @@ fn rename_task_id(path: &str, operation: &mut Operation) -> String {
 /// Makes every capture of `path`, a route's, a required path parameter, and
 /// removes the path parameters it does not capture; adding the ones
 /// the operation does not document: of the schemas a scalar or tuple
-/// `Path<T>` left in [`PATH_SCHEMAS`], in order, or else strings. OpenAPI
+/// `Path<T>` left in [`PATH_SCHEMAS`], in order, or else of an object's
+/// other properties, in [`PATH_OTHER`], or else strings. OpenAPI
 /// requires every path parameter, and requires it.
 fn add_path_parameters(path: &str, operation: &mut Operation) {
     let (mut schemas, each) = match operation.extensions.shift_remove(PATH_SCHEMAS) {
@@ -739,6 +744,7 @@ fn add_path_parameters(path: &str, operation: &mut Operation) {
         Some(serde_json::Value::Object(mut each)) => (Vec::new().into_iter(), each.remove("each")),
         _ => (Vec::new().into_iter(), None),
     };
+    let other = operation.extensions.shift_remove(PATH_OTHER);
     let not_unnamed: Vec<String> = operation
         .extensions
         .shift_remove(PATH_NOT_UNNAMED)
@@ -785,6 +791,7 @@ fn add_path_parameters(path: &str, operation: &mut Operation) {
             continue;
         }
         let schema = unnamed
+            .or_else(|| other.clone())
             .and_then(|schema| schemars::Schema::try_from(schema).ok())
             .unwrap_or_else(|| schemars::json_schema!({"type": "string"}));
         operation
@@ -1305,6 +1312,104 @@ mod tests {
         let name = &document["paths"]["/split"]["post"]["parameters"][0];
         assert_eq!(name["name"], "name");
         assert_eq!(name["required"], true, "{name}");
+    }
+
+    #[tokio::test]
+    async fn a_query_field_required_beside_a_reference_is_required() {
+        /// What `Named` refers to, where `name` is optional.
+        #[derive(JsonSchema)]
+        #[expect(dead_code, reason = "only its schema is read")]
+        struct Base {
+            name: Option<String>,
+        }
+
+        /// `Base`, which requires `name` beside its reference.
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "only its schema is read")]
+        struct Named {
+            name: String,
+        }
+
+        impl JsonSchema for Named {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                "Named".into()
+            }
+
+            fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                let mut base = generator.subschema_for::<Base>();
+                base.insert("required".to_owned(), serde_json::json!(["name"]));
+                schemars::json_schema!({"allOf": [base]})
+            }
+        }
+
+        async fn named(_: Query<Named>) {}
+
+        let app: axum::Router = Router::new()
+            .route("/named", named)
+            .openapi(OpenApi::new("named", "1.0.0"))
+            .into();
+        let document = testing::get(&app, "/openapi.json").await.body;
+        let name = &document["paths"]["/named"]["post"]["parameters"][0];
+        assert_eq!(name["name"], "name", "{document}");
+        assert_eq!(name["required"], true, "{name}");
+    }
+
+    #[tokio::test]
+    async fn a_path_object_with_other_properties_keeps_its_fields_schemas() {
+        /// `id`, and any other capture, as a string.
+        #[derive(serde::Deserialize)]
+        struct Tagged {
+            id: u32,
+            #[serde(flatten)]
+            rest: std::collections::HashMap<String, String>,
+        }
+
+        impl JsonSchema for Tagged {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                "Tagged".into()
+            }
+
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                schemars::json_schema!({
+                    "type": "object",
+                    "properties": {"id": {"type": "integer"}},
+                    "required": ["id"],
+                    "additionalProperties": {"type": "string"},
+                })
+            }
+        }
+
+        async fn tagged(Path(tagged): Path<Tagged>) -> Plain {
+            format!("{} {}", tagged.id, tagged.rest["tag"]).into()
+        }
+
+        async fn map(_: Path<std::collections::HashMap<String, u32>>) {}
+
+        let app: axum::Router = Router::new()
+            .route("/items/{id}/{tag}", tagged)
+            .openapi(OpenApi::new("tagged", "1.0.0"))
+            .into();
+        assert_eq!(testing::post(&app, "/items/7/red", "").await.body, "7 red");
+        let document = testing::get(&app, "/openapi.json").await.body;
+        let parameters = &document["paths"]["/items/{id}/{tag}"]["post"]["parameters"];
+        let schema = |name: &str| {
+            parameters
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|parameter| parameter["name"] == name)
+                .map(|parameter| parameter["schema"]["type"].clone())
+        };
+        assert_eq!(schema("id"), Some("integer".into()), "{parameters}");
+        assert_eq!(schema("tag"), Some("string".into()), "{parameters}");
+        // A map, which has no fields, still gives every capture its values'.
+        let app: axum::Router = Router::new()
+            .route("/map/{a}", map)
+            .openapi(OpenApi::new("map", "1.0.0"))
+            .into();
+        let document = testing::get(&app, "/openapi.json").await.body;
+        let a = &document["paths"]["/map/{a}"]["post"]["parameters"][0];
+        assert_eq!(a["schema"]["type"], "integer", "{a}");
     }
 
     #[tokio::test]

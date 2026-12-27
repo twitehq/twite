@@ -191,6 +191,7 @@ where
             extra: Some(routes),
             extra_operations,
             uses: inner.uses,
+            task: true,
         }
     }
 }

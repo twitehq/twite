@@ -62,6 +62,20 @@ where
     }
 }
 
+/// One result per input, made of the outputs of several batches.
+pub(super) struct Grouped<T>(pub(super) Vec<Result<T>>);
+
+impl<T> BatchOutput for Grouped<T> {
+    type Item = T;
+
+    fn into_results(self, len: usize) -> Vec<Result<T>> {
+        if self.0.len() != len {
+            return mismatch(len, self.0.len());
+        }
+        self.0
+    }
+}
+
 /// The same error for every request of a batch. The first keeps the source;
 /// the others are copies without it, so the cause is logged once.
 pub(super) fn replicate<T>(error: Error, len: usize) -> Vec<Result<T>> {

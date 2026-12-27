@@ -83,9 +83,10 @@
 //! Work already accepted waits for a model that loads instead: a
 //! [task](crate::task) queued, or recovered when the application starts,
 //! stays pending, without a slot, until the models its route uses loaded,
-//! then runs on the instances it took, its time starting then; a request
-//! already in a [batch](crate::batch) waits within its own time, and a batch
-//! no caller waits for any more does not run. A new request is refused, as
+//! then runs on the instances it took, in a batch too, its time starting
+//! then, or fails at once if one had failed; a request already in a
+//! [batch](crate::batch) waits within its own time, and a batch no caller
+//! waits for any more does not run. A new request is refused, as
 //! is a new task or a retry at a route using the model.
 //!
 //! # Reloading
@@ -147,9 +148,9 @@ pub(crate) use self::registry::{
 };
 
 /// The extension of a request for work already accepted, such as a task's,
-/// with the instances it took when it started: the models it uses are
-/// those, or waited for while they load, not refused, as a new request's
-/// are.
+/// with the instances it took when it started, or the failure of one that
+/// had failed: the models it uses are those, or waited for while they load,
+/// not refused, as a new request's are.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Accepted(pub(crate) Instances);
 

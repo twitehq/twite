@@ -207,8 +207,11 @@ fn has_limited_part(schema: &serde_json::Value) -> bool {
         .into_iter()
         .flatten()
         .any(|(_, part)| {
-            let part = part.get("items").unwrap_or(part);
+            // On the part, or each of a repeated one's, as its schema has it.
             part.get(MAX_BYTES).is_some()
+                || part
+                    .get("items")
+                    .is_some_and(|each| each.get(MAX_BYTES).is_some())
         })
 }
 
@@ -847,11 +850,22 @@ mod tests {
                 caption: String,
             }
 
+            /// A part limited whose schema is an array, but sent once.
+            #[derive(FromMultipart)]
+            #[multipart(crate = "crate")]
+            #[expect(dead_code, reason = "only its schema is read")]
+            struct Values {
+                #[multipart(limit = "16 B", default)]
+                values: crate::extract::Json<Vec<u32>>,
+            }
+
             async fn gallery(_: Multipart<Gallery>) {}
+            async fn values(_: Multipart<Values>) {}
 
             let app: axum::Router = Router::new()
                 .route("/transcribe", transcribe)
                 .route("/gallery", gallery)
+                .route("/values", values)
                 .openapi(crate::openapi::OpenApi::new("transcriber", "1.0.0"))
                 .into();
             let document = crate::testing::get(&app, "/openapi.json").await.body;
@@ -877,12 +891,16 @@ mod tests {
             assert_eq!(images["description"], "At most 1024 bytes each.");
             assert!(parts("/gallery")["caption"][crate::extract::multipart::MAX_BYTES].is_null());
 
-            let too_large = &document["paths"]["/transcribe"]["post"]["responses"]["413"];
-            let description = too_large["description"].as_str().unwrap_or_default();
-            assert!(
-                description.contains("A part is larger than its limit."),
-                "{too_large}"
-            );
+            let values = &parts("/values")["values"];
+            assert_eq!(values[crate::extract::multipart::MAX_BYTES], 16, "{values}");
+            for path in ["/transcribe", "/gallery", "/values"] {
+                let too_large = &document["paths"][path]["post"]["responses"]["413"];
+                let description = too_large["description"].as_str().unwrap_or_default();
+                assert!(
+                    description.contains("A part is larger than its limit."),
+                    "{path}: {too_large}"
+                );
+            }
         }
 
         fn audio() -> Part {

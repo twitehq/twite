@@ -20,7 +20,7 @@ use super::{Load, Loaded, ModelHandle, ModelId, name};
 trait Started: Check {
     fn as_any(&self) -> &dyn Any;
 
-    /// Its instance now, as a [`Loaded`] of the model, or why there is none.
+    /// Its instance now, or why there is none.
     fn take(&self) -> Taken;
 
     /// Waits until the model is not loading.
@@ -29,11 +29,11 @@ trait Started: Check {
 
 /// A model's instance now, or why there is none.
 enum Taken {
-    Loaded(Box<dyn Any + Send + Sync>),
+    /// Not loading: an `Option<Loaded<M>>` of the model, `None` once it
+    /// failed.
+    Now(Box<dyn Any + Send + Sync>),
     /// Loading: the error for a new request.
     Loading(Error),
-    /// Failed: its extractor answers why.
-    Failed,
 }
 
 impl<M: Load> Started for ModelHandle<M> {
@@ -43,8 +43,7 @@ impl<M: Load> Started for ModelHandle<M> {
 
     fn take(&self) -> Taken {
         match self.now() {
-            Some(Ok(loaded)) => Taken::Loaded(Box::new(loaded)),
-            Some(Err(_)) => Taken::Failed,
+            Some(now) => Taken::Now(Box::new(now.ok())),
             None => Taken::Loading(super::handle::loading::<M>()),
         }
     }
@@ -63,7 +62,7 @@ pub(crate) struct RouteModels(Vec<(TypeId, Arc<dyn Started>)>);
 
 /// What taking a route's models gives.
 pub(crate) enum Admission {
-    /// The instance of each one loaded: a failed one has none.
+    /// The instance of each one, or that it failed.
     Ready(Instances),
     /// One is loading: the error for a new request, and what waits for it.
     Loading(Error, Pin<Box<dyn Future<Output = ()> + Send>>),
@@ -76,10 +75,9 @@ impl RouteModels {
         let mut instances = HashMap::new();
         for (id, model) in &self.0 {
             match model.take() {
-                Taken::Loaded(loaded) => {
-                    instances.insert(*id, loaded);
+                Taken::Now(now) => {
+                    instances.insert(*id, now);
                 }
-                Taken::Failed => {}
                 Taken::Loading(error) => {
                     return Admission::Loading(error, Arc::clone(model).ready());
                 }
@@ -89,18 +87,20 @@ impl RouteModels {
     }
 }
 
-/// The instances a task took when it started, by model: what its
-/// extractors give it.
+/// The instances a task took when it started, by model, or that one had
+/// failed: what its extractors give it.
 #[derive(Clone, Default)]
 pub(crate) struct Instances(Arc<HashMap<TypeId, Box<dyn Any + Send + Sync>>>);
 
 impl Instances {
-    /// The instance of `M`, if taken.
-    pub(crate) fn get<M: Load>(&self) -> Option<Loaded<M>> {
-        self.0
+    /// The instance of `M`, or its error if it had failed; `None` if `M` was
+    /// not taken.
+    pub(crate) fn get<M: Load>(&self) -> Option<twite_core::Result<Loaded<M>>> {
+        let now = self
+            .0
             .get(&TypeId::of::<M>())?
-            .downcast_ref::<Loaded<M>>()
-            .cloned()
+            .downcast_ref::<Option<Loaded<M>>>()?;
+        Some(now.clone().ok_or_else(super::handle::failed::<M>))
     }
 }
 
@@ -310,8 +310,12 @@ impl Registry {
         Self { drain, ..self }
     }
 
-    /// The registry, knowing the models each route uses: `uses`, by path.
-    pub(crate) fn with_routes(self, uses: &[(String, ModelId)]) -> Self {
+    /// The registry, knowing the models each task endpoint uses: `uses`,
+    /// by path, which is its tasks' route, without a trailing `/`.
+    pub(crate) fn with_routes<'a>(
+        self,
+        uses: impl IntoIterator<Item = (&'a str, ModelId)>,
+    ) -> Self {
         let mut routes: HashMap<String, Vec<TypeId>> = HashMap::new();
         for (path, model) in uses {
             routes
@@ -325,8 +329,8 @@ impl Registry {
         }
     }
 
-    /// The models the route at `path` uses: what a task submitted there
-    /// runs on. Holds the models, not the registry.
+    /// The models the task endpoint at `path` uses: what a task submitted
+    /// there runs on. Holds the models, not the registry.
     pub(crate) fn models_for(&self, path: &str) -> RouteModels {
         RouteModels(
             self.routes

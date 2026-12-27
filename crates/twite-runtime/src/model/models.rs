@@ -661,6 +661,36 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_task_does_not_wait_for_the_model_of_an_endpoint_at_its_path_with_a_slash() {
+        use crate::task::task;
+
+        async fn plain() -> Json<&'static str> {
+            Json("plain")
+        }
+
+        let app = axum::Router::from(
+            Router::new()
+                .route("/plain", task(plain))
+                .route("/plain/", version)
+                .model::<Weights>(),
+        );
+
+        // While the model of `/plain/` loads.
+        let reply = send(&app, request(Method::POST, "/plain/", None)).await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        let submitted = send(&app, request(Method::POST, "/plain", None)).await;
+        assert_eq!(
+            submitted.status,
+            StatusCode::ACCEPTED,
+            "{:?}",
+            submitted.body
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let task = testing::get(&app, &location(&submitted)).await;
+        assert_eq!(task.body["status"], "completed", "not waiting for it");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_task_submitted_again_is_answered_while_its_model_loads() {
         let router = accepting();
         let models = router.models();
@@ -1031,6 +1061,59 @@ mod tests {
             recovered.unwrap().map(|swapped| swapped.generation),
             Some(2)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_admitted_on_a_failed_model_fails_though_it_recovers() {
+        use crate::extract::FromRequestParts as _;
+        use crate::model::{Accepted, Admission, MODEL_FAILED};
+        use crate::task::task;
+
+        /// Fails to load at first, then takes a second.
+        struct Broken;
+
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+
+        crate::testing::model_settings!(BrokenConfig = "broken");
+
+        impl Load for Broken {
+            type Config = BrokenConfig;
+
+            async fn load(_: BrokenConfig) -> Result<Self> {
+                if LOADS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(twite_core::Error::internal("the weights are gone"));
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok(Self)
+            }
+        }
+
+        async fn uses(_: Model<Broken>) {}
+
+        let router = Router::new().route("/uses", task(uses)).model::<Broken>();
+        let models = router.models();
+        let _app = axum::Router::from(router);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let registry = models.registry.get().unwrap().upgrade().unwrap();
+
+        // Admitted while it is failed, then it starts to recover.
+        let Admission::Ready(instances) = registry.models_for("/uses").take() else {
+            panic!("a failed model is not loading");
+        };
+        let recovering = tokio::spawn(async move { models.reload::<Broken>().await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let (mut parts, ()) = axum::http::Request::new(()).into_parts();
+        parts.extensions.insert(registry);
+        parts.extensions.insert(Accepted(instances));
+        let extracted = tokio::time::timeout(
+            Duration::from_millis(100),
+            Model::<Broken>::from_request_parts(&mut parts, &()),
+        )
+        .await
+        .expect("answered at once, not after the recovery");
+        assert_eq!(extracted.unwrap_err().code(), MODEL_FAILED);
+        recovering.await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]

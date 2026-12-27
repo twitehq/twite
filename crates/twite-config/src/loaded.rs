@@ -3,9 +3,9 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use figment::Figment;
-use figment::providers::{Env, Format as _, Serialized, Toml};
-use figment::value::Dict;
+use figment::providers::{Data, Env, Format as _, Serialized, Toml};
+use figment::value::{Dict, Map};
+use figment::{Figment, Metadata, Profile, Provider};
 use serde::de::DeserializeOwned;
 
 use crate::{Config, ConfigError, ConfigErrorKind};
@@ -53,7 +53,7 @@ impl LoadedConfig {
         };
         let mut figment = Figment::new();
         if let Some(file) = file {
-            figment = figment.merge(Toml::file_exact(file));
+            figment = figment.merge(TomlFile::read(file)?);
         }
         let figment = figment.merge(environment());
         // Read now, so that a file that does not parse is an error here, not
@@ -173,6 +173,44 @@ fn file(path: &Path) -> Result<Option<PathBuf>, ConfigError> {
             ConfigErrorKind::Unreadable,
             format!("cannot be read: {error}"),
         )),
+    }
+}
+
+/// A configuration file's TOML, read here, so that a file that cannot be
+/// read is told apart from one that does not parse: named after the file,
+/// as figment names its own.
+struct TomlFile {
+    path: PathBuf,
+    toml: Data<Toml>,
+}
+
+impl TomlFile {
+    /// Reads the file at `path`.
+    fn read(path: PathBuf) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(&path).map_err(|error| {
+            let (kind, why) = match error.kind() {
+                ErrorKind::InvalidData => (ConfigErrorKind::Invalid, "is not UTF-8".to_owned()),
+                _ => (
+                    ConfigErrorKind::Unreadable,
+                    format!("cannot be read: {error}"),
+                ),
+            };
+            ConfigError::of(kind, format!("{} {why}", path.display()))
+        })?;
+        Ok(Self {
+            toml: Toml::string(&text),
+            path,
+        })
+    }
+}
+
+impl Provider for TomlFile {
+    fn metadata(&self) -> Metadata {
+        Metadata::from("TOML file", self.path.as_path())
+    }
+
+    fn data(&self) -> Result<Map<Profile, Dict>, figment::Error> {
+        self.toml.data()
     }
 }
 
@@ -345,6 +383,51 @@ other = {}",
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("`TWITE_` environment"), "{error}");
+
+            // A setting of the file is named after it.
+            jail.set_env("TWITE_SERVER__TIMEOUT", "30s");
+            jail.create_file("settings.toml", "[server]\nmax_body_size = \"lots\"")?;
+            let error = LoadedConfig::load()
+                .unwrap()
+                .get::<Server>()
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("settings.toml"), "{error}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::result_large_err,
+        reason = "figment's `Jail` takes a closure returning its own error"
+    )]
+    fn a_file_that_cannot_be_read_is_told_apart_from_one_that_does_not_parse() {
+        Jail::expect_with(|jail| {
+            jail.clear_env();
+            jail.set_env("TWITE_CONFIG", "settings.toml");
+            std::fs::write("settings.toml", [0xff, 0xfe]).unwrap();
+            let error = LoadedConfig::load().unwrap_err();
+            assert_eq!(error.kind(), ConfigErrorKind::Invalid);
+            assert!(error.to_string().contains("is not UTF-8"), "{error}");
+
+            // A file, whose contents cannot be read.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+
+                jail.create_file("settings.toml", "[server]")?;
+                let unreadable = std::fs::Permissions::from_mode(0o000);
+                std::fs::set_permissions("settings.toml", unreadable).unwrap();
+                // Unless permissions are not enforced, as for root.
+                if std::fs::read("settings.toml").is_err() {
+                    let error = LoadedConfig::load().unwrap_err();
+                    assert_eq!(error.kind(), ConfigErrorKind::Unreadable);
+                    assert!(error.to_string().contains("cannot be read"), "{error}");
+                }
+                std::fs::set_permissions("settings.toml", std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+            }
             Ok(())
         });
     }
